@@ -83,6 +83,14 @@ cronJob:
   #   effect: "NoSchedule"
   nodeSelector: {}
   # kubernetes.io/os: linux
+  # Karpenter doesn't consolidate or drift a node while an agent run is on it. A run on
+  # a busy cluster takes minutes; a node removed under it kills the run before it reports,
+  # and every hourly run that dies this way leaves the hour unexported until a later run.
+  # The node is held only for the run (activeDeadlineSeconds caps it); long-running
+  # OneLens pods (Prometheus, VictoriaMetrics) don't get this, as it would hold their
+  # node for good.
+  podAnnotations:
+    karpenter.sh/do-not-disrupt: "true"
 # Environment variables
 env:
   # Health Checker URLs
@@ -136,6 +144,9 @@ victoriaMetrics:
     size: 10Gi
   tolerations: []
   nodeSelector: {}
+  # Pod annotations. No karpenter.sh/do-not-disrupt by default: VictoriaMetrics runs all
+  # the time, so it would keep its node out of consolidation and drift for good.
+  podAnnotations: {}
   scrapeConfigs: ""
   extraScrapeConfigs: ""
 # Network cost attribution (opt-in)

@@ -32,6 +32,10 @@ spec:
             {{- with .Values.cronjob.labels }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- with .Values.cronjob.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
         spec:
           serviceAccountName: {{ .Values.cronjob.serviceAccount.name }}
           {{- with .Values.cronjob.nodeSelector }}

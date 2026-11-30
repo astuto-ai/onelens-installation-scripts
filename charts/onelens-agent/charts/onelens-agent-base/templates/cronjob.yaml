@@ -18,6 +18,10 @@ spec:
         metadata:
           labels:
             app: {{ include "onelens-agent.fullname" . }}
+          {{- with .Values.cronJob.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
         spec:
           serviceAccountName: {{ include "onelens-agent.serviceAccountName" . }}
           {{- with .Values.cronJob.nodeSelector }}

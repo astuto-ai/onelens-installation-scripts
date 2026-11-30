@@ -173,6 +173,17 @@ if [ -n "$CURRENT_TTL" ] && [ "$CURRENT_TTL" -lt 86400 ] 2>/dev/null; then
     }' 2>/dev/null && echo "CronJob Job TTL raised to 24h (was ${CURRENT_TTL}s)" || true
 fi
 
+# Karpenter: don't consolidate or drift the node an updater run is on. A run killed during
+# helm upgrade leaves the release pending until a later run sorts it out. Deployer charts
+# from 2.1.133 set this; older ones don't, so add it here (it applies from the next run).
+CURRENT_DND=$(kubectl get cronjob onelensupdater -n onelens-agent \
+    -o jsonpath='{.spec.jobTemplate.spec.template.metadata.annotations.karpenter\.sh/do-not-disrupt}' 2>/dev/null || true)
+if [ "$CURRENT_DND" != "true" ]; then
+    kubectl patch cronjob onelensupdater -n onelens-agent --type='merge' --field-manager='Helm' \
+        -p='{"spec":{"jobTemplate":{"spec":{"template":{"metadata":{"annotations":{"karpenter.sh/do-not-disrupt":"true"}}}}}}}' \
+        >/dev/null 2>&1 && echo "CronJob onelensupdater: added karpenter.sh/do-not-disrupt to its pods" || true
+fi
+
 # Check if the previous updater run was OOMKilled.
 # The cgroup memory limit (256Mi) counts RSS + kernel page cache. On large clusters,
 # helm/kubectl binaries (~50MB each) plus accumulated page cache exceed 256Mi during
@@ -3970,12 +3981,19 @@ if [ -n "$AGENT_CJ_EXISTS" ]; then
                 # Agent OOM memory: handled in pre-helm section via ONELENS_MEMORY_LIMIT bump.
                 # kubectl patches to CronJobs get overwritten by the next helm upgrade (~5 min).
                 # Bumping via helm --set is durable — _guard_memory preserves it on subsequent runs.
-                if [ "$AGENT_TERM_REASON" = "OOMKilled" ] || [ "$AGENT_EXIT_CODE" = "137" ] || echo "$AGENT_FAIL_LOGS" | grep -qiE 'out of memory|cannot allocate memory|MemoryError' 2>/dev/null; then
+                # That bump fires only for a container OOMKilled at its limit. Exit 137 without
+                # OOMKilled is a SIGKILL from outside (an eviction, or its node being removed),
+                # and memory isn't raised for it, so it must not be reported as an OOM.
+                if [ "$AGENT_TERM_REASON" = "OOMKilled" ]; then
                     if [ "$_AGENT_OOM_BUMPED" = "true" ]; then
                         echo "Agent OOM detected — memory already bumped in pre-helm section (${ONELENS_MEMORY_LIMIT})"
                     else
                         echo "Agent OOM detected — will be addressed on next patching run via helm upgrade"
                     fi
+                elif echo "$AGENT_FAIL_LOGS" | grep -qiE 'out of memory|cannot allocate memory|MemoryError' 2>/dev/null; then
+                    echo "Agent ran out of memory inside its process (see its logs) without being OOMKilled at its ${ONELENS_MEMORY_LIMIT} limit; memory is not raised for this"
+                elif [ "$AGENT_EXIT_CODE" = "137" ]; then
+                    echo "Agent killed from outside (exit 137, reason ${AGENT_TERM_REASON:-unknown}, not OOMKilled at its ${ONELENS_MEMORY_LIMIT} limit): likely evicted or its node was removed; memory not raised"
                 fi
             fi
         else
