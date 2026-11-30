@@ -26,6 +26,10 @@ spec:
       labels:
         app: onelens-agent-victoriametrics
         component: victoriametrics
+      {{- with .Values.victoriaMetrics.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       serviceAccountName: onelens-agent-prometheus-server
       securityContext:

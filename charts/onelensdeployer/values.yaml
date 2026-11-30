@@ -293,6 +293,11 @@ cronjob:
   ttlSecondsAfterFinished: 86400 # 24h — keeps failed pods for OOM detection by next patching run. History limits (1 success, 1 failed) do the real cleanup.
   # Labels specific to the updater cronjob
   labels: {}
+  # Karpenter doesn't consolidate or drift a node while an updater run is on it: a run
+  # killed during helm upgrade leaves the release pending until a later run sorts it out.
+  # patching.sh adds the same annotation to updater CronJobs from older charts.
+  podAnnotations:
+    karpenter.sh/do-not-disrupt: "true"
   env:
     deployment_type: cronjob
     NETWORK_COSTS_ENABLED: ""
