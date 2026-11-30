@@ -80,6 +80,15 @@ cronJob:
   # node shutdown, preemption) instead of failing the hour; agent errors still fail at once.
   # Rendered as a podFailurePolicy on Kubernetes 1.26+ with restartPolicy Never.
   retryOnDisruption: true
+  # Per-run scratch volume: a small PVC (generic ephemeral volume, deleted with the pod)
+  # mounted at /scratch with TMPDIR pointing at it, so the files a run writes before upload
+  # don't count toward the pod's ephemeral-storage limit. Off by default; patching.sh turns
+  # it on for a cluster once an agent pod is evicted for ephemeral storage (a cluster whose
+  # admission policy rewrote the agent's limit to 1Gi evicted every run).
+  scratchVolume:
+    enabled: false
+    size: "5Gi"
+    storageClass: "" # empty: storageClass.name (onelens-sc)
   suspend: false # Suspend the job
   restartPolicy: "Never" # Restart the job on failure
   healthCheck: false # Set to true to enable health check for cronjob pod
