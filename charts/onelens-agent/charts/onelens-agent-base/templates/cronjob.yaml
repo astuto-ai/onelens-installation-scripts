@@ -57,6 +57,15 @@ spec:
                   name: {{ include "onelens-agent.fullname" . }}-secrets
             resources:
               {{- toYaml .Values.resources | nindent 14 }}
+            {{- if dig "scratchVolume" "enabled" false .Values.cronJob }}
+            # The run's files go to a per-run PVC instead of the container's ephemeral storage
+            env:
+              - name: TMPDIR
+                value: /scratch
+            volumeMounts:
+              - name: scratch
+                mountPath: /scratch
+            {{- end }}
             {{- if .Values.cronJob.healthCheck }}
             readinessProbe:
               httpGet:
@@ -67,4 +76,21 @@ spec:
               timeoutSeconds: 5
               failureThreshold: 20
             {{- end }}
+          {{- if dig "scratchVolume" "enabled" false .Values.cronJob }}
+          # Per-run PVC (generic ephemeral volume): created with the pod, deleted with it.
+          # PVC storage doesn't count toward the pod's ephemeral-storage limit.
+          volumes:
+            - name: scratch
+              ephemeral:
+                volumeClaimTemplate:
+                  metadata:
+                    labels:
+                      app: {{ include "onelens-agent.fullname" . }}-scratch
+                  spec:
+                    accessModes: ["ReadWriteOnce"]
+                    storageClassName: {{ (dig "scratchVolume" "storageClass" "" .Values.cronJob) | default .Values.storageClass.name | quote }}
+                    resources:
+                      requests:
+                        storage: {{ (dig "scratchVolume" "size" "" .Values.cronJob) | default "5Gi" | quote }}
+          {{- end }}
           restartPolicy: {{ .Values.cronJob.restartPolicy }}
