@@ -418,6 +418,43 @@ _max_cpu() {
   if [[ "$ma" -ge "$mb" ]]; then echo "$a"; else echo "$b"; fi
 }
 
+# _storage_to_mi "$quantity" — a Kubernetes storage quantity (1Gi, 500M, 1.5Gi, 2T, 512Ki,
+# 1073741824) in Mi, rounded down; empty when it can't be read
+_storage_to_mi() {
+  echo "$1" | awk '
+    match($0, /^[0-9]+(\.[0-9]+)?/) {
+      n = substr($0, 1, RLENGTH); u = substr($0, RLENGTH + 1)
+      f["Ki"] = 1024; f["Mi"] = 1048576; f["Gi"] = 1073741824; f["Ti"] = 1099511627776; f["Pi"] = 1125899906842624
+      f["k"] = 1e3; f["M"] = 1e6; f["G"] = 1e9; f["T"] = 1e12; f["P"] = 1e15; f[""] = 1
+      if (u in f) printf "%d\n", n * f[u] / 1048576
+    }'
+}
+
+# agent_ephemeral_storage "$limitranges_json" — the agent container's ephemeral-storage request
+# and limit (Mi) within the namespace's LimitRanges (kubectl get limitrange -o json):
+# "<request> <limit> [note]". An explicit limit replaces the default a LimitRange (or an
+# admission policy) would inject; a LimitRange max still caps it, a min raises the request,
+# and maxLimitRequestRatio raises the request to fit.
+agent_ephemeral_storage() {
+  local json="${1:-}" req="$_AGENT_EPHEMERAL_REQUEST_MI" lim="$_AGENT_EPHEMERAL_LIMIT_MI" note="" q v
+  local sel='.items[]?.spec.limits[]? | select(.type == "Container" or .type == "Pod")'
+  for q in $(echo "$json" | jq -r "$sel | .max[\"ephemeral-storage\"] // empty" 2>/dev/null); do
+    v=$(_storage_to_mi "$q")
+    if [ -n "$v" ] && [ "$v" -gt 0 ] && [ "$v" -lt "$lim" ]; then lim="$v"; note="limit capped by a LimitRange max of $q"; fi
+  done
+  [ "$req" -gt "$lim" ] && req="$lim"
+  for q in $(echo "$json" | jq -r "$sel | .min[\"ephemeral-storage\"] // empty" 2>/dev/null); do
+    v=$(_storage_to_mi "$q")
+    if [ -n "$v" ] && [ "$v" -gt "$req" ]; then req="$v"; fi
+  done
+  [ "$req" -gt "$lim" ] && req="$lim"
+  for q in $(echo "$json" | jq -r "$sel | .maxLimitRequestRatio[\"ephemeral-storage\"] // empty" 2>/dev/null); do
+    v=$(awk -v l="$lim" -v r="$q" 'BEGIN { if (r + 0 > 0) { x = l / r; y = int(x); if (y < x) y++; print y } }')
+    if [ -n "$v" ] && [ "$v" -gt "$req" ]; then req="$v"; fi
+  done
+  echo "$req $lim${note:+ $note}"
+}
+
 # _max_memory "$a" "$b"
 # Return the larger of two memory strings (preserving original format).
 _max_memory() {
@@ -448,6 +485,8 @@ _USAGE_CAP_KSM_MEM=4800     # max KSM memory for mega clusters (Mi)
 _USAGE_CAP_OPENCOST_MEM=4800 # max OpenCost memory for mega clusters (Mi)
 _USAGE_CAP_AGENT_MEM=8192   # max agent memory (raised 4096→8192 in v2.1.66; agent mem scales with metric cardinality/cost data volume, not just pod count — 5 customer clusters hit the 4GB cap)
 _USAGE_CAP_CPU=1200          # 2x very-large maximum CPU (millicores)
+_AGENT_EPHEMERAL_REQUEST_MI=1024 # agent container's local disk request (Mi): what a run writes before upload
+_AGENT_EPHEMERAL_LIMIT_MI=8192   # ...and limit; busy clusters' runs write up to ~2.4Gi, and a 1Gi limit a cluster injected evicted every run once its data passed 1Gi
 _NODE_FIT_PERCENT=85         # a memory raise stops at this share of the largest node's allocatable memory; the rest is left for DaemonSets
 _SIZING_MIN_COVERAGE_PERCENT=67 # nothing is lowered until usage data covers this share of the evaluation window; after a days-long Prometheus outage a 72h window held ~10 minutes, and the full evaluation cut KSM, OpenCost and the agent to fit them
 _HELM_WAIT_MAX=600           # longest helm --wait (s), as before
@@ -4216,6 +4255,18 @@ HELM_CMD="$HELM_CMD \
   --set-string prometheus.server.retention=\"$PROMETHEUS_RETENTION\" \
   --set-string prometheus.server.retentionSize=\"$PROMETHEUS_RETENTION_SIZE\""
 
+# Agent ephemeral storage: the local disk a run writes before upload. Set explicitly so a
+# default a LimitRange or admission policy injects doesn't apply (a cluster's 1Gi default
+# evicted every run once its hourly data passed 1Gi); a LimitRange max still caps it.
+read -r AGENT_EPHEMERAL_REQUEST_MI AGENT_EPHEMERAL_LIMIT_MI _agent_es_note <<< \
+    "$(agent_ephemeral_storage "$(kubectl get limitrange -n onelens-agent -o json 2>/dev/null || true)")"
+echo "Agent ephemeral storage: request ${AGENT_EPHEMERAL_REQUEST_MI}Mi, limit ${AGENT_EPHEMERAL_LIMIT_MI}Mi${_agent_es_note:+ ($_agent_es_note)}"
+if [ "$AGENT_EPHEMERAL_LIMIT_MI" -lt 2048 ] 2>/dev/null; then
+    echo "WARNING: agent runs on busy clusters write over 1Gi before upload, and a run that writes more than ${AGENT_EPHEMERAL_LIMIT_MI}Mi is evicted. Raise the LimitRange max for ephemeral-storage in namespace onelens-agent."
+fi
+HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.requests.ephemeral-storage=${AGENT_EPHEMERAL_REQUEST_MI}Mi"
+HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.limits.ephemeral-storage=${AGENT_EPHEMERAL_LIMIT_MI}Mi"
+
 # Resource allocations (dynamically calculated based on cluster size)
 HELM_CMD="$HELM_CMD \
   --set prometheus.server.resources.requests.cpu=\"$PROMETHEUS_CPU_REQUEST\" \
@@ -4900,9 +4951,10 @@ if [ -n "$AGENT_CJ_EXISTS" ]; then
         echo "Recent agent jobs:"
         echo "$AGENT_JOBS" | awk '{printf "  %s %s\n", $1, $2}'
 
-        # Find failed agent pods
+        # Find failed agent pods. ContainerStatusUnknown (the node went away under the pod) and
+        # Evicted are failures too: without them the diagnosis below never ran for those pods.
         AGENT_FAILED_PODS=$(kubectl get pods -n onelens-agent --no-headers 2>/dev/null \
-            | grep -E "$AGENT_POD_PATTERN" | grep -E 'Error|OOMKilled|CrashLoopBackOff' | tail -3 || true)
+            | grep -E "$AGENT_POD_PATTERN" | grep -E 'Error|OOMKilled|CrashLoopBackOff|ContainerStatusUnknown|Evicted' | tail -3 || true)
 
         if [ -n "$AGENT_FAILED_PODS" ]; then
             echo "Failed agent pods:"
