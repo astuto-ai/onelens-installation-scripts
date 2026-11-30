@@ -3212,6 +3212,18 @@ HELM_CMD="$HELM_CMD \
   --set-string prometheus.server.retention=\"$PROMETHEUS_RETENTION\" \
   --set-string prometheus.server.retentionSize=\"$PROMETHEUS_RETENTION_SIZE\""
 
+# Agent ephemeral storage: the local disk a run writes before upload. Set explicitly so a
+# default a LimitRange or admission policy injects doesn't apply (a cluster's 1Gi default
+# evicted every run once its hourly data passed 1Gi); a LimitRange max still caps it.
+read -r AGENT_EPHEMERAL_REQUEST_MI AGENT_EPHEMERAL_LIMIT_MI _agent_es_note <<< \
+    "$(agent_ephemeral_storage "$(kubectl get limitrange -n onelens-agent -o json 2>/dev/null || true)")"
+echo "Agent ephemeral storage: request ${AGENT_EPHEMERAL_REQUEST_MI}Mi, limit ${AGENT_EPHEMERAL_LIMIT_MI}Mi${_agent_es_note:+ ($_agent_es_note)}"
+if [ "$AGENT_EPHEMERAL_LIMIT_MI" -lt 2048 ] 2>/dev/null; then
+    echo "WARNING: agent runs on busy clusters write over 1Gi before upload, and a run that writes more than ${AGENT_EPHEMERAL_LIMIT_MI}Mi is evicted. Raise the LimitRange max for ephemeral-storage in namespace onelens-agent."
+fi
+HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.requests.ephemeral-storage=${AGENT_EPHEMERAL_REQUEST_MI}Mi"
+HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.limits.ephemeral-storage=${AGENT_EPHEMERAL_LIMIT_MI}Mi"
+
 # Resource allocations (dynamically calculated based on cluster size)
 HELM_CMD="$HELM_CMD \
   --set prometheus.server.resources.requests.cpu=\"$PROMETHEUS_CPU_REQUEST\" \
@@ -3896,9 +3908,10 @@ if [ -n "$AGENT_CJ_EXISTS" ]; then
         echo "Recent agent jobs:"
         echo "$AGENT_JOBS" | awk '{printf "  %s %s\n", $1, $2}'
 
-        # Find failed agent pods
+        # Find failed agent pods. ContainerStatusUnknown (the node went away under the pod) and
+        # Evicted are failures too: without them the diagnosis below never ran for those pods.
         AGENT_FAILED_PODS=$(kubectl get pods -n onelens-agent --no-headers 2>/dev/null \
-            | grep -E "$AGENT_POD_PATTERN" | grep -E 'Error|OOMKilled|CrashLoopBackOff' | tail -3 || true)
+            | grep -E "$AGENT_POD_PATTERN" | grep -E 'Error|OOMKilled|CrashLoopBackOff|ContainerStatusUnknown|Evicted' | tail -3 || true)
 
         if [ -n "$AGENT_FAILED_PODS" ]; then
             echo "Failed agent pods:"

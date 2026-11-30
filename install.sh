@@ -753,6 +753,14 @@ CMD="helm upgrade --install onelens-agent -n onelens-agent $CREATE_NS_FLAG $CHAR
     --set-string prometheus.server.persistentVolume.size=\"$PROMETHEUS_VOLUME_SIZE\" \
     --set onelens-agent.storageClass.provisioner=\"$STORAGE_CLASS_PROVISIONER\""
 
+# Agent ephemeral storage: the local disk a run writes before upload. Set explicitly so a
+# default a LimitRange or admission policy injects doesn't apply; a LimitRange max caps it.
+read -r AGENT_EPHEMERAL_REQUEST_MI AGENT_EPHEMERAL_LIMIT_MI _agent_es_note <<< \
+    "$(agent_ephemeral_storage "$(kubectl get limitrange -n onelens-agent -o json 2>/dev/null || true)")"
+echo "Agent ephemeral storage: request ${AGENT_EPHEMERAL_REQUEST_MI}Mi, limit ${AGENT_EPHEMERAL_LIMIT_MI}Mi${_agent_es_note:+ ($_agent_es_note)}"
+CMD+=" --set-string onelens-agent.resources.requests.ephemeral-storage=${AGENT_EPHEMERAL_REQUEST_MI}Mi"
+CMD+=" --set-string onelens-agent.resources.limits.ephemeral-storage=${AGENT_EPHEMERAL_LIMIT_MI}Mi"
+
 # VictoriaMetrics: when METRICS_BACKEND=victoriametrics, disable Prometheus server
 # but keep KSM and pushgateway (they are subcharts of the prometheus chart).
 if [ "$METRICS_BACKEND" = "victoriametrics" ]; then

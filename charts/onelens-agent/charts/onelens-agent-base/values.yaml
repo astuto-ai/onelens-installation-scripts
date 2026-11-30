@@ -61,9 +61,14 @@ resources:
   requests:
     cpu: "100m"
     memory: "128Mi"
+    # Local disk a run writes before upload. Set explicitly so a default a LimitRange or
+    # admission policy injects doesn't apply (a cluster's 1Gi default evicted every run once
+    # its hourly data passed 1Gi). install.sh/patching.sh keep it within a LimitRange max.
+    ephemeral-storage: "1Gi"
   limits:
     cpu: "500m"
     memory: "256Mi"
+    ephemeral-storage: "8Gi"
 # CronJob configuration
 cronJob:
   cronSchedule: "0 * * * *" # Run once an hour at the top of the hour
