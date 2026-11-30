@@ -4267,6 +4267,31 @@ fi
 HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.requests.ephemeral-storage=${AGENT_EPHEMERAL_REQUEST_MI}Mi"
 HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.limits.ephemeral-storage=${AGENT_EPHEMERAL_LIMIT_MI}Mi"
 
+# Agent scratch volume: a per-run PVC for those files, so they don't count toward the pod's
+# ephemeral-storage limit at all. An explicit limit isn't enough where an admission policy
+# rewrites it (a cluster cut the agent's 8Gi back to 1Gi and the kubelet evicted every run).
+# Turned on once an agent pod is evicted for ephemeral storage, and kept on via the sizing
+# state (remove agent.scratch_volume from onelens-agent-sizing-state to turn it off).
+AGENT_SCRATCH_VOLUME=$(kubectl get configmap onelens-agent-sizing-state -n onelens-agent \
+    -o jsonpath='{.data.agent\.scratch_volume}' 2>/dev/null || true)
+if [ "$AGENT_SCRATCH_VOLUME" = "true" ]; then
+    echo "Agent scratch volume: on"
+else
+    _agent_evicted=$(kubectl get pods -n onelens-agent -o json 2>/dev/null | jq -r '
+        [.items[] | select(.metadata.name | test("^onelens-agent-(manual-)?[0-9]+-"))
+         | select(.status.reason == "Evicted" and ((.status.message // "") | test("ephemeral"; "i")))
+         | "\(.metadata.name): \(.status.message)"][0] // empty' 2>/dev/null || true)
+    if [ -n "$_agent_evicted" ]; then
+        AGENT_SCRATCH_VOLUME=true
+        kubectl patch configmap onelens-agent-sizing-state -n onelens-agent --type merge \
+            -p "{\"data\":{\"agent.scratch_volume\":\"true\",\"agent.scratch_volume_since\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}" >/dev/null 2>&1 || true
+        echo "Agent scratch volume: turning on (${_agent_evicted})"
+    fi
+fi
+if [ "$AGENT_SCRATCH_VOLUME" = "true" ]; then
+    HELM_CMD="$HELM_CMD --set onelens-agent.cronJob.scratchVolume.enabled=true"
+fi
+
 # Resource allocations (dynamically calculated based on cluster size)
 HELM_CMD="$HELM_CMD \
   --set prometheus.server.resources.requests.cpu=\"$PROMETHEUS_CPU_REQUEST\" \
@@ -4852,6 +4877,25 @@ diagnose_agent_pod_end() {
         "Pod status: phase=\(.status.phase // "-") reason=\(.status.reason // "-") message=\((.status.message // "-") | .[0:200])",
         (.status.conditions[]? | select(.type == "DisruptionTarget")
             | "DisruptionTarget: reason=\(.reason // "-") message=\((.message // "-") | .[0:200])")' 2>/dev/null || true
+    # The pod's ephemeral-storage as admitted, next to the CronJob template's: when they differ,
+    # something rewrote the pod at admission. Policy engines usually leave annotations naming
+    # the policy (kyverno, gatekeeper).
+    local pod_es tpl_es
+    pod_es=$(echo "$pod_json" | jq -r --arg c "${AGENT_CONTAINER_NAME:-onelens-agent}" '
+        ([.spec.containers[]? | select(.name == $c)][0].resources // {}) as $r
+        | "\($r.requests["ephemeral-storage"] // "-")/\($r.limits["ephemeral-storage"] // "-")"' 2>/dev/null || true)
+    tpl_es=$(kubectl get cronjob "${AGENT_CJ_NAME:-onelens-agent}" -n onelens-agent -o json 2>/dev/null | jq -r --arg c "${AGENT_CONTAINER_NAME:-onelens-agent}" '
+        ([.spec.jobTemplate.spec.template.spec.containers[]? | select(.name == $c)][0].resources // {}) as $r
+        | "\($r.requests["ephemeral-storage"] // "-")/\($r.limits["ephemeral-storage"] // "-")"' 2>/dev/null || true)
+    if [ -n "$pod_es" ]; then
+        echo "Ephemeral storage (request/limit): pod=$pod_es CronJob template=${tpl_es:--}"
+        if [ -n "$tpl_es" ] && [ "${pod_es#*/}" != "${tpl_es#*/}" ] && [ "${pod_es#*/}" != "-" ] && [ "${tpl_es#*/}" != "-" ]; then
+            echo "  The pod's limit differs from the template's: rewritten at admission (a mutating policy or webhook), or the pod predates the template"
+        fi
+    fi
+    echo "$pod_json" | jq -r '.metadata.annotations // {} | to_entries[]
+        | select(.key | test("kyverno|gatekeeper|mutat|policies"; "i"))
+        | "Pod annotation: \(.key)=\(.value | tostring | .[0:200])"' 2>/dev/null || true
     node=$(echo "$pod_json" | jq -r '.spec.nodeName // empty' 2>/dev/null || true)
     [ -n "$node" ] || return 0
     if node_out=$(kubectl get node "$node" -o json 2>&1); then
