@@ -71,6 +71,10 @@ cronJob:
   successfulJobsHistoryLimit: 1 # Number of successful jobs to keep
   failedJobsHistoryLimit: 2 # Number of failed jobs to keep
   backoffLimit: 0 # Number of retries before giving up
+  # Start a replacement pod when a run's pod is killed with its node (spot reclaim, drain,
+  # node shutdown, preemption) instead of failing the hour; agent errors still fail at once.
+  # Rendered as a podFailurePolicy on Kubernetes 1.26+ with restartPolicy Never.
+  retryOnDisruption: true
   suspend: false # Suspend the job
   restartPolicy: "Never" # Restart the job on failure
   healthCheck: false # Set to true to enable health check for cronjob pod

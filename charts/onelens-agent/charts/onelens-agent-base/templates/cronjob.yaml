@@ -13,6 +13,16 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: {{ .Values.cronJob.backoffLimit }}
+      {{- if and .Values.cronJob.retryOnDisruption (eq (toString .Values.cronJob.restartPolicy) "Never") (semverCompare ">=1.26-0" .Capabilities.KubeVersion.Version) }}
+      # A pod killed with its node (spot reclaim, drain, node shutdown, preemption) carries
+      # the DisruptionTarget condition. Don't count it toward backoffLimit: the Job starts a
+      # replacement instead of failing the hour. An agent error still fails the Job at once.
+      podFailurePolicy:
+        rules:
+          - action: Ignore
+            onPodConditions:
+              - type: DisruptionTarget
+      {{- end }}
       activeDeadlineSeconds: {{ .Values.cronJob.activeDeadlineSeconds }}
       template:
         metadata:
