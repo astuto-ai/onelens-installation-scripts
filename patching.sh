@@ -4789,6 +4789,29 @@ fi
 # Without the agent CronJob sending data, Prometheus/KSM/OpenCost are useless.
 # Check its health, diagnose failures, and fix what we can.
 
+# diagnose_agent_pod_end "$pod" — what ended a failed agent pod, for pods killed from
+# outside (exit 137 without OOMKilled, logs gone): the pod's own status reason/message
+# (Evicted, node shutdown, ...), the DisruptionTarget condition the control plane sets when
+# it evicts, preempts or garbage-collects a pod, and the node it ran on (still there or not,
+# spot or on-demand, which pool). Prints nothing it can't read.
+diagnose_agent_pod_end() {
+    local pod="$1" pod_json node node_out
+    pod_json=$(kubectl get pod "$pod" -n onelens-agent -o json 2>/dev/null) || return 0
+    echo "$pod_json" | jq -r '
+        "Pod status: phase=\(.status.phase // "-") reason=\(.status.reason // "-") message=\((.status.message // "-") | .[0:200])",
+        (.status.conditions[]? | select(.type == "DisruptionTarget")
+            | "DisruptionTarget: reason=\(.reason // "-") message=\((.message // "-") | .[0:200])")' 2>/dev/null || true
+    node=$(echo "$pod_json" | jq -r '.spec.nodeName // empty' 2>/dev/null || true)
+    [ -n "$node" ] || return 0
+    if node_out=$(kubectl get node "$node" -o json 2>&1); then
+        echo "$node_out" | jq -r --arg n "$node" '.metadata.labels // {} | . as $l |
+            "Node: \($n) capacity=\($l["karpenter.sh/capacity-type"] // $l["eks.amazonaws.com/capacityType"] // (if $l["cloud.google.com/gke-spot"] == "true" or $l["cloud.google.com/gke-preemptible"] == "true" then "spot" else null end) // $l["kubernetes.azure.com/scalesetpriority"] // "unknown") pool=\($l["karpenter.sh/nodepool"] // $l["eks.amazonaws.com/nodegroup"] // $l["cloud.google.com/gke-nodepool"] // $l["agentpool"] // "-")"' 2>/dev/null || true
+    elif echo "$node_out" | grep -qi 'notfound'; then
+        echo "Node: $node (gone: the node was removed after the pod ran)"
+    fi
+    return 0
+}
+
 echo ""
 echo "=== AGENT CRONJOB HEALTH ==="
 
@@ -4909,10 +4932,11 @@ if [ -n "$AGENT_CJ_EXISTS" ]; then
                     -o jsonpath="{.spec.containers[?(@.name==\"$AGENT_CONTAINER_NAME\")].resources.limits.memory}" 2>/dev/null || true)
 
                 echo "Diagnosis: pod=$AGENT_FAIL_POD reason=$AGENT_TERM_REASON exitCode=$AGENT_EXIT_CODE memLimit=$AGENT_MEM_LIMIT"
+                diagnose_agent_pod_end "$AGENT_FAIL_POD"
 
-                # Get events for the failed pod (FailedScheduling, ImagePull, etc.)
+                # Get events for the failed pod (FailedScheduling, ImagePull, eviction, etc.)
                 AGENT_FAIL_EVENTS=$(kubectl get events -n onelens-agent --field-selector "involvedObject.name=$AGENT_FAIL_POD" --no-headers 2>/dev/null \
-                    | grep -iE 'Failed|Error|OOM|Back' | tail -5 || true)
+                    | grep -iE 'Failed|Error|OOM|Back|Evict|Kill|Preempt|Taint|Shutdown|NodeNotReady|Delet' | tail -5 || true)
                 if [ -n "$AGENT_FAIL_EVENTS" ]; then
                     echo "--- Agent pod events ---"
                     echo "$AGENT_FAIL_EVENTS"
