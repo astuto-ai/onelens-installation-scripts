@@ -455,6 +455,33 @@ agent_ephemeral_storage() {
   echo "$req $lim${note:+ $note}"
 }
 
+# agent_scratch_storage_class "$storageclasses_json" "$provisioner" ["$skip"] — the StorageClass
+# for the agent's per-run scratch PVC (kubectl get storageclass -o json): onelens-sc if it
+# exists, else the cluster's default class, else a class with the given provisioner (the one
+# the release's own volume uses), else one with a known cloud block-disk provisioner;
+# WaitForFirstConsumer classes first, then by name. Never a Retain class (every hourly run
+# would leave its volume behind), a static one (no-provisioner), or $skip (a class that failed
+# to provision). Empty when no class fits. onelens-sc is missing on most EBS clusters: their
+# releases run with storageClass.enabled=false, so Helm deleted it.
+agent_scratch_storage_class() {
+  echo "${1:-}" | jq -r --arg pref "${2:-}" --arg skip "${3:-}" '
+    def csi: {"kubernetes.io/aws-ebs": "ebs.csi.aws.com", "kubernetes.io/gce-pd": "pd.csi.storage.gke.io",
+              "kubernetes.io/azure-disk": "disk.csi.azure.com"}[.] // .;
+    def ranked: sort_by([(.wffc | not), .name]);
+    ($pref | csi) as $p
+    | [.items[]?
+       | select(.metadata.name != $skip and (.reclaimPolicy // "Delete") == "Delete" and (.provisioner // "") != ""
+                and .provisioner != "kubernetes.io/no-provisioner")
+       | (.metadata.annotations // {}) as $a
+       | {name: .metadata.name, prov: (.provisioner | csi), wffc: (.volumeBindingMode == "WaitForFirstConsumer"),
+          default: (($a["storageclass.kubernetes.io/is-default-class"] // $a["storageclass.beta.kubernetes.io/is-default-class"] // "") == "true")}] as $c
+    | ([$c[] | select(.name == "onelens-sc")]
+       + ([$c[] | select(.default)] | ranked)
+       + ([$c[] | select($p != "" and .prov == $p)] | ranked)
+       + ([$c[] | select(.prov as $x | ["ebs.csi.aws.com", "pd.csi.storage.gke.io", "disk.csi.azure.com"] | map(. == $x) | any)] | ranked))
+    | .[0].name // empty' 2>/dev/null || true
+}
+
 # _max_memory "$a" "$b"
 # Return the larger of two memory strings (preserving original format).
 _max_memory() {
@@ -4272,13 +4299,61 @@ HELM_CMD="$HELM_CMD --set-string onelens-agent.resources.limits.ephemeral-storag
 # rewrites it (a cluster cut the agent's 8Gi back to 1Gi and the kubelet evicted every run).
 # Turned on once an agent pod is evicted for ephemeral storage, and kept on via the sizing
 # state (remove agent.scratch_volume from onelens-agent-sizing-state to turn it off).
-AGENT_SCRATCH_VOLUME=$(kubectl get configmap onelens-agent-sizing-state -n onelens-agent \
-    -o jsonpath='{.data.agent\.scratch_volume}' 2>/dev/null || true)
-if [ "$AGENT_SCRATCH_VOLUME" = "true" ]; then
-    echo "Agent scratch volume: on"
-else
-    _agent_evicted=$(kubectl get pods -n onelens-agent -o json 2>/dev/null | jq -r '
-        [.items[] | select(.metadata.name | test("^onelens-agent-(manual-)?[0-9]+-"))
+# The PVC's StorageClass must exist and provision. onelens-sc is gone on most EBS clusters
+# (their releases run with storageClass.enabled=false, so Helm deleted it), and a run whose
+# PVC never binds stays Pending for its whole deadline. So the class is picked from the
+# cluster's own (agent_scratch_storage_class), runs stuck on a scratch PVC that can't bind are
+# cleared, and a class that failed to provision is not used again for 24h.
+_AGENT_PODS_JSON=$(kubectl get pods -n onelens-agent -o json 2>/dev/null || true)
+_SC_LIST_JSON=$(kubectl get storageclass -o json 2>/dev/null || true)
+_sc_list_ok=false   # (jq 1.6's -e passes on empty input, so compare the output instead)
+[ "$(echo "$_SC_LIST_JSON" | jq -r '.items | type' 2>/dev/null || true)" = "array" ] && _sc_list_ok=true
+
+# Runs stuck Pending on their scratch PVC. With WaitForFirstConsumer the PVC is Pending until
+# the pod is scheduled, so a run waiting for a node is left alone: it counts only once the
+# scheduler has picked a node (or the class binds immediately), or the class doesn't exist.
+_stuck_runs=$(echo "$_AGENT_PODS_JSON" | jq -r '
+    .items[]? | select(.metadata.name | test("^onelens-agent-(manual-)?[0-9]+-"))
+    | select(.status.phase == "Pending" and .metadata.deletionTimestamp == null)
+    | ([.spec.volumes[]? | select(.name == "scratch" and .ephemeral != null)][0]) as $v
+    | select($v != null)
+    | "\(.metadata.name) \((now - (.metadata.creationTimestamp | fromdateiso8601)) | floor) \($v.ephemeral.volumeClaimTemplate.spec.storageClassName // "-") \([.metadata.ownerReferences[]? | select(.kind == "Job") | .name][0] // "-")"' 2>/dev/null || true)
+while read -r _sp _sage _ssc _sjob <&3; do
+    [ -n "$_sp" ] || continue
+    _pvc_json=$(kubectl get pvc "${_sp}-scratch" -n onelens-agent -o json 2>/dev/null || true)
+    _pvc_phase=$(echo "$_pvc_json" | jq -r '.status.phase // empty' 2>/dev/null || true)
+    [ "$_pvc_phase" = "Bound" ] && continue
+    _pvc_node=$(echo "$_pvc_json" | jq -r '.metadata.annotations["volume.kubernetes.io/selected-node"] // empty' 2>/dev/null || true)
+    _sc_mode=$(echo "$_SC_LIST_JSON" | jq -r --arg n "$_ssc" '.items[]? | select(.metadata.name == $n) | .volumeBindingMode // "Immediate"' 2>/dev/null || true)
+    _pvc_event=$(kubectl get events -n onelens-agent --field-selector "involvedObject.name=${_sp}-scratch" -o json 2>/dev/null \
+        | jq -r '[.items[]? | "\(.reason): \(.message)"] | last // empty' 2>/dev/null || true)
+    _why="" _block=false
+    if [ "$_ssc" != "-" ] && [ "$_sc_list_ok" = "true" ] && [ -z "$_sc_mode" ]; then
+        _why="StorageClass $_ssc does not exist"
+    elif [ "$_sage" -ge 600 ] && [ -z "$_pvc_json" ]; then
+        _why="its PVC was never created"; _block=true
+    elif [ "$_sage" -ge 600 ] && { [ -n "$_pvc_node" ] || [ "$_sc_mode" = "Immediate" ]; }; then
+        _why="its PVC (StorageClass $_ssc) is still ${_pvc_phase:-unbound}"; _block=true
+    fi
+    [ -n "$_why" ] || continue
+    echo "WARNING: Agent run $_sp stuck Pending for ${_sage}s: $_why${_pvc_event:+ ($_pvc_event)}"
+    if [ "$_sjob" != "-" ]; then
+        kubectl delete job "$_sjob" -n onelens-agent --wait=false >/dev/null 2>&1 && echo "  Deleted Job $_sjob so the next run can start" || true
+    else
+        kubectl delete pod "$_sp" -n onelens-agent --wait=false >/dev/null 2>&1 && echo "  Deleted pod $_sp" || true
+    fi
+    if [ "$_block" = "true" ] && [ "$_ssc" != "-" ]; then
+        kubectl patch configmap onelens-agent-sizing-state -n onelens-agent --type merge -p "$(jq -nc \
+            --arg sc "$_ssc" --arg at "$(date -u +%s)" --arg why "$_why${_pvc_event:+ ($_pvc_event)}" \
+            '{data: {"agent.scratch_volume_blocked_sc": $sc, "agent.scratch_volume_blocked_at": $at, "agent.scratch_volume_blocked_reason": $why}}')" >/dev/null 2>&1 || true
+    fi
+done 3<<< "$_stuck_runs"
+
+_SIZING_JSON=$(kubectl get configmap onelens-agent-sizing-state -n onelens-agent -o json 2>/dev/null || true)
+AGENT_SCRATCH_VOLUME=$(echo "$_SIZING_JSON" | jq -r '.data["agent.scratch_volume"] // empty' 2>/dev/null || true)
+if [ "$AGENT_SCRATCH_VOLUME" != "true" ]; then
+    _agent_evicted=$(echo "$_AGENT_PODS_JSON" | jq -r '
+        [.items[]? | select(.metadata.name | test("^onelens-agent-(manual-)?[0-9]+-"))
          | select(.status.reason == "Evicted" and ((.status.message // "") | test("ephemeral"; "i")))
          | "\(.metadata.name): \(.status.message)"][0] // empty' 2>/dev/null || true)
     if [ -n "$_agent_evicted" ]; then
@@ -4289,7 +4364,28 @@ else
     fi
 fi
 if [ "$AGENT_SCRATCH_VOLUME" = "true" ]; then
-    HELM_CMD="$HELM_CMD --set onelens-agent.cronJob.scratchVolume.enabled=true"
+    _sc_summary=$(echo "$_SC_LIST_JSON" | jq -r '[.items[]? | (.metadata.annotations // {}) as $a
+        | "\(.metadata.name) (\(.provisioner), \(.reclaimPolicy // "Delete"), \(.volumeBindingMode // "Immediate")\(if ($a["storageclass.kubernetes.io/is-default-class"] // "") == "true" then ", default" else "" end))"]
+        | join("; ")' 2>/dev/null || true)
+    echo "StorageClasses: ${_sc_summary:-(none readable)}"
+    _blocked_sc=$(echo "$_SIZING_JSON" | jq -r '.data["agent.scratch_volume_blocked_sc"] // empty' 2>/dev/null || true)
+    _blocked_at=$(echo "$_SIZING_JSON" | jq -r '.data["agent.scratch_volume_blocked_at"] // empty' 2>/dev/null || true)
+    _blocked_why=$(echo "$_SIZING_JSON" | jq -r '.data["agent.scratch_volume_blocked_reason"] // empty' 2>/dev/null || true)
+    case "$_blocked_at" in ''|*[!0-9]*) _blocked_at=0 ;; esac
+    if [ -n "$_blocked_sc" ] && [ $(( $(date -u +%s) - _blocked_at )) -ge 86400 ]; then
+        _blocked_sc=""   # blocked over 24h ago: try that class again
+    fi
+    if [ -n "$_blocked_sc" ]; then
+        echo "Agent scratch volume: skipping StorageClass $_blocked_sc for 24h, it did not provision a run's volume ($_blocked_why); remove agent.scratch_volume_blocked_sc from onelens-agent-sizing-state to retry sooner"
+    fi
+    AGENT_SCRATCH_SC=$(agent_scratch_storage_class "$_SC_LIST_JSON" "$SC_PROVISIONER" "$_blocked_sc")
+    if [ -z "$AGENT_SCRATCH_SC" ]; then
+        echo "WARNING: Agent scratch volume: off, no StorageClass fits (needs a dynamic provisioner and reclaimPolicy Delete${_blocked_sc:+, other than $_blocked_sc}); agent runs keep using the container's ephemeral storage"
+    else
+        echo "Agent scratch volume: on (StorageClass $AGENT_SCRATCH_SC)"
+        HELM_CMD="$HELM_CMD --set onelens-agent.cronJob.scratchVolume.enabled=true"
+        HELM_CMD="$HELM_CMD --set-string onelens-agent.cronJob.scratchVolume.storageClass=$AGENT_SCRATCH_SC"
+    fi
 fi
 
 # Resource allocations (dynamically calculated based on cluster size)
