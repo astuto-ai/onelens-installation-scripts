@@ -105,6 +105,33 @@ agent_ephemeral_storage() {
   echo "$req $lim${note:+ $note}"
 }
 
+# agent_scratch_storage_class "$storageclasses_json" "$provisioner" ["$skip"] — the StorageClass
+# for the agent's per-run scratch PVC (kubectl get storageclass -o json): onelens-sc if it
+# exists, else the cluster's default class, else a class with the given provisioner (the one
+# the release's own volume uses), else one with a known cloud block-disk provisioner;
+# WaitForFirstConsumer classes first, then by name. Never a Retain class (every hourly run
+# would leave its volume behind), a static one (no-provisioner), or $skip (a class that failed
+# to provision). Empty when no class fits. onelens-sc is missing on most EBS clusters: their
+# releases run with storageClass.enabled=false, so Helm deleted it.
+agent_scratch_storage_class() {
+  echo "${1:-}" | jq -r --arg pref "${2:-}" --arg skip "${3:-}" '
+    def csi: {"kubernetes.io/aws-ebs": "ebs.csi.aws.com", "kubernetes.io/gce-pd": "pd.csi.storage.gke.io",
+              "kubernetes.io/azure-disk": "disk.csi.azure.com"}[.] // .;
+    def ranked: sort_by([(.wffc | not), .name]);
+    ($pref | csi) as $p
+    | [.items[]?
+       | select(.metadata.name != $skip and (.reclaimPolicy // "Delete") == "Delete" and (.provisioner // "") != ""
+                and .provisioner != "kubernetes.io/no-provisioner")
+       | (.metadata.annotations // {}) as $a
+       | {name: .metadata.name, prov: (.provisioner | csi), wffc: (.volumeBindingMode == "WaitForFirstConsumer"),
+          default: (($a["storageclass.kubernetes.io/is-default-class"] // $a["storageclass.beta.kubernetes.io/is-default-class"] // "") == "true")}] as $c
+    | ([$c[] | select(.name == "onelens-sc")]
+       + ([$c[] | select(.default)] | ranked)
+       + ([$c[] | select($p != "" and .prov == $p)] | ranked)
+       + ([$c[] | select(.prov as $x | ["ebs.csi.aws.com", "pd.csi.storage.gke.io", "disk.csi.azure.com"] | map(. == $x) | any)] | ranked))
+    | .[0].name // empty' 2>/dev/null || true
+}
+
 # _max_memory "$a" "$b"
 # Return the larger of two memory strings (preserving original format).
 _max_memory() {
