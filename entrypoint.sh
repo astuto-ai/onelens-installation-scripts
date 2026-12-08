@@ -1,8 +1,25 @@
 #!/bin/bash
 
+# Credentials (REGISTRATION_ID, CLUSTER_TOKEN, API_BASE_URL, GCP_API_KEY) come from Secret
+# onelens-agent-secrets. Deployer charts from 2.1.138 mount it read-only as files (CIS
+# Kubernetes 5.4.1: secrets as files, not environment variables); older charts inject the
+# same keys as env vars, which still work. A value read from a file is kept in an
+# unexported shell variable, so curl, kubectl and helm don't get it in their environment.
+ONELENS_SECRETS_DIR="${ONELENS_SECRETS_DIR:-/var/run/secrets/onelens}"
+for _key in REGISTRATION_ID CLUSTER_TOKEN API_BASE_URL GCP_API_KEY; do
+    [ -e "$ONELENS_SECRETS_DIR/$_key" ] || continue
+    if ! _val=$(cat "$ONELENS_SECRETS_DIR/$_key" 2>/dev/null); then
+        echo "WARNING: cannot read $ONELENS_SECRETS_DIR/$_key"
+        continue
+    fi
+    unset "$_key"
+    printf -v "$_key" '%s' "$_val"
+done
+unset _key _val
+
 # Global API endpoint
-# Driven by API_BASE_URL (injected from onelens-agent-secrets by the deployer CronJob)
-# so relocated/air-gapped installs reach the configured control plane, not the default infra.
+# Driven by API_BASE_URL (from onelens-agent-secrets) so relocated/air-gapped installs
+# reach the configured control plane, not the default infra.
 API_ENDPOINT="${API_BASE_URL:-https://api-in.onelens.cloud}"
 
 # Proxy Configuration
@@ -42,6 +59,18 @@ update_cluster_logs() {
     curl -s --location --request PUT "${API_ENDPOINT}/v1/kubernetes/cluster-version" \
         --header 'Content-Type: application/json' \
         --data "$payload" >/dev/null
+}
+
+# patching.sh is fetched from the git tag of the cluster's patching_version. Scripts from
+# before 2.1.138 read credentials only from the environment, so when the credentials came
+# from files, pass them to that one process. Newer scripts read the files themselves.
+run_patching_script() {
+    if grep -q 'ONELENS_SECRETS_DIR' "./$SCRIPT_NAME"; then
+        ./"$SCRIPT_NAME"
+    else
+        REGISTRATION_ID="$REGISTRATION_ID" CLUSTER_TOKEN="$CLUSTER_TOKEN" \
+            API_BASE_URL="${API_BASE_URL:-}" GCP_API_KEY="${GCP_API_KEY:-}" ./"$SCRIPT_NAME"
+    fi
 }
 
 echo "deployment_type: $deployment_type"
@@ -483,7 +512,7 @@ DCGM_EOF
 
     # Execute the patching script and capture output
     PATCH_LOG_FILE=$(mktemp)
-    ./"$SCRIPT_NAME" 2>&1 | tee "$PATCH_LOG_FILE"
+    run_patching_script 2>&1 | tee "$PATCH_LOG_FILE"
     PATCH_EXIT=${PIPESTATUS[0]}
     PATCH_OUTPUT=$(cat "$PATCH_LOG_FILE")
     rm -f "$PATCH_LOG_FILE"
@@ -579,7 +608,7 @@ DCGM_EOF
 
     # Execute the patching script and capture full output for diagnostics
     PATCH_LOG_FILE=$(mktemp)
-    ./"$SCRIPT_NAME" 2>&1 | tee "$PATCH_LOG_FILE"
+    run_patching_script 2>&1 | tee "$PATCH_LOG_FILE"
     PATCH_EXIT=${PIPESTATUS[0]}
     PATCH_OUTPUT=$(cat "$PATCH_LOG_FILE")
     rm -f "$PATCH_LOG_FILE"

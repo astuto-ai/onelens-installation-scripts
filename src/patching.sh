@@ -39,11 +39,18 @@ _send_patching_logs() {
 }
 trap _send_patching_logs EXIT
 
-# Bootstrap credentials from environment early so milestone reporting works from the start.
-# CronJob template injects REGISTRATION_ID and CLUSTER_TOKEN from onelens-agent-secrets.
-# These may be overwritten later by helm get values, but env vars are available immediately.
-REGISTRATION_ID="${REGISTRATION_ID:-}"
-CLUSTER_TOKEN="${CLUSTER_TOKEN:-}"
+# Bootstrap credentials early so milestone reporting works from the start. They come from
+# onelens-agent-secrets: deployer charts from 2.1.138 mount it read-only as files under
+# ONELENS_SECRETS_DIR (CIS Kubernetes 5.4.1); older charts inject the keys as env vars.
+# Env first, so both work. Values read from files stay unexported. CLUSTER_TOKEN,
+# REGISTRATION_ID and API_BASE_URL may be overwritten later by helm get values.
+# entrypoint.sh looks for the name ONELENS_SECRETS_DIR to know this script reads the files.
+ONELENS_SECRETS_DIR="${ONELENS_SECRETS_DIR:-/var/run/secrets/onelens}"
+_secret_file() { cat "$ONELENS_SECRETS_DIR/$1" 2>/dev/null || true; }
+REGISTRATION_ID="${REGISTRATION_ID:-$(_secret_file REGISTRATION_ID)}"
+CLUSTER_TOKEN="${CLUSTER_TOKEN:-$(_secret_file CLUSTER_TOKEN)}"
+API_BASE_URL="${API_BASE_URL:-$(_secret_file API_BASE_URL)}"
+GCP_API_KEY="${GCP_API_KEY:-$(_secret_file GCP_API_KEY)}"
 
 # Milestone reporting: send partial patching_logs to the API mid-run.
 # If the run OOMs or times out, we can see in the DB how far it got.
@@ -610,12 +617,12 @@ else
   echo "WARNING: Could not read existing release values. Using defaults."
   CLUSTER_NAME=""
   ACCOUNT_ID=""
-  # Preserve API_BASE_URL from environment (injected by deployer CronJob from
+  # Preserve API_BASE_URL read at the top (the deployer CronJob's copy of
   # onelens-agent-secrets). Don't blank it — it's our fallback when helm get values
   # fails due to RBAC, and hardcoding it would repoint relocated installs at the old infra.
   API_BASE_URL="${API_BASE_URL:-https://api-in.onelens.cloud}"
-  # Preserve CLUSTER_TOKEN and REGISTRATION_ID from environment (injected by deployer CronJob
-  # from onelens-agent-secrets). Don't blank them — they're our fallback when helm get values
+  # Preserve CLUSTER_TOKEN and REGISTRATION_ID read at the top (the deployer CronJob's copy
+  # of onelens-agent-secrets). Don't blank them — they're our fallback when helm get values
   # fails due to RBAC. Helm upgrade will be skipped but API reporting and diagnostics continue.
   CLUSTER_TOKEN="${CLUSTER_TOKEN:-}"
   REGISTRATION_ID="${REGISTRATION_ID:-}"
@@ -633,7 +640,7 @@ else
   SC_PROVISIONER=""
   SC_EFS_FSID=""
   # Don't blank the GCP/OpenCost API key when `helm get values` fails. Seed it from
-  # the deployer's own env (injected from onelens-agent-secrets). The resolver below
+  # the deployer's copy of onelens-agent-secrets (read at the top). The resolver below
   # (runs for both branches) then tries the live OpenCost Deployment as a final source.
   GKE_API_KEY="${GCP_API_KEY:-}"
   GKE_DISK_TYPE=""
@@ -690,7 +697,7 @@ fi
 # The key is only re-applied to the release via --set (no --reuse-values), so if it is
 # empty here it would be blanked on the next upgrade and OpenCost panics ("Supply a GCP
 # Key"). Recover it from, in order: the helm release value (read above), the live OpenCost
-# Deployment's CLOUD_PROVIDER_API_KEY env, and the deployer's own env (from the secret).
+# Deployment's CLOUD_PROVIDER_API_KEY env, and the deployer's copy of the secret.
 # If the release value is empty AND a cluster read errored (so we can't tell whether a key
 # exists), skip the upgrade rather than risk shipping an empty key.
 GKE_API_KEY_SOURCE="release-values"
@@ -709,7 +716,7 @@ fi
 if [ -z "$GKE_API_KEY" ] && [ -n "${GCP_API_KEY:-}" ]; then
     GKE_API_KEY="$GCP_API_KEY"
     GKE_API_KEY_SOURCE="deployer-env-secret"
-    echo "Recovered OpenCost GCP API key from deployer env (onelens-agent-secrets)."
+    echo "Recovered OpenCost GCP API key from the deployer's onelens-agent-secrets."
 fi
 # Guard: on a GKE cluster, if we still have no key AND the OpenCost Deployment exists but
 # could not be read (kubectl error, not a confirmed-empty key), don't blank a possibly-good
@@ -3190,9 +3197,9 @@ fi
 
 # OpenCost GCP API key: re-apply whenever we have one, independent of StorageClass
 # detection — a transient empty SC_PROVISIONER read must never drop the key. Also persist
-# it to onelens-agent-secrets so the deployer env (and future runs) can recover it even if
+# it to onelens-agent-secrets so the deployer (and future runs) can recover it even if
 # the helm release value is pruned. GKE_API_KEY was resolved earlier from release values /
-# live Deployment / deployer env.
+# live Deployment / the deployer's copy of the secret.
 if [ -n "$GKE_API_KEY" ]; then
     HELM_CMD="$HELM_CMD --set prometheus-opencost-exporter.opencost.exporter.cloudProviderApiKey=\"$GKE_API_KEY\""
     HELM_CMD="$HELM_CMD --set onelens-agent.secrets.GCP_API_KEY=\"$GKE_API_KEY\""
