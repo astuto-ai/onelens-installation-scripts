@@ -68,32 +68,22 @@ spec:
                 - name: POD_COUNT_OVERRIDE
                   value: {{ .Values.podCountOverride | quote }}
                 {{- end }}
-                - name: REGISTRATION_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: onelens-agent-secrets
-                      key: REGISTRATION_ID
-                      optional: true
-                - name: CLUSTER_TOKEN
-                  valueFrom:
-                    secretKeyRef:
-                      name: onelens-agent-secrets
-                      key: CLUSTER_TOKEN
-                      optional: true
-                - name: API_BASE_URL
-                  valueFrom:
-                    secretKeyRef:
-                      name: onelens-agent-secrets
-                      key: API_BASE_URL
-                      optional: true
-                # OpenCost GCP API key (GKE). Durable fallback so patching can re-apply it
-                # even when `helm get values` fails — prevents dropping it on upgrade.
-                - name: GCP_API_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: onelens-agent-secrets
-                      key: GCP_API_KEY
-                      optional: true
-
+              # onelens-agent-secrets (REGISTRATION_ID, CLUSTER_TOKEN, API_BASE_URL, and
+              # GCP_API_KEY on GKE) is mounted as read-only files, not env vars: CIS
+              # Kubernetes 5.4.1. entrypoint.sh and patching.sh read the files. GCP_API_KEY
+              # there is patching's fallback when `helm get values` fails, so the key is
+              # never dropped on upgrade.
+              volumeMounts:
+                - name: onelens-agent-secrets
+                  mountPath: /var/run/secrets/onelens
+                  readOnly: true
+          volumes:
+            # optional: the Secret is created by the install Job. Until then the
+            # directory is empty and the updater exits without doing anything.
+            - name: onelens-agent-secrets
+              secret:
+                secretName: onelens-agent-secrets
+                optional: true
+                defaultMode: 0400
           restartPolicy: {{ .Values.cronjob.restartPolicy }}
 {{- end }}
