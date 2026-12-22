@@ -1,14 +1,15 @@
 # Build kubectl and helm from their upstream release tags instead of downloading
-# the published binaries. Every published kubectl and helm v3 release still bundles
-# golang.org/x/net < v0.62.0, which customer image scanners report as HIGH. The
-# only change from upstream is the module bump below; drop this stage once
-# upstream releases ship it. Runs on the build host and cross-compiles, so the
-# arm64 image does not compile under QEMU.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine3.24 AS tools
+# the published binaries. The published kubectl and helm v3 releases lag behind on
+# the Go patch release and golang.org/x/net, which customer image scanners report
+# as HIGH. The only changes from upstream are the Go version and the module bump
+# below; when Trivy flags either, raise them to its "Fixed Version". Drop this stage
+# once upstream releases ship them. Runs on the build host and cross-compiles, so
+# the arm64 image does not compile under QEMU.
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24 AS tools
 RUN apk add --no-cache git make bash
 ARG KUBECTL_VERSION=v1.35.10
 ARG HELM_VERSION=v3.22.1
-ARG GO_MOD_BUMPS="golang.org/x/net@v0.62.0"
+ARG GO_MOD_BUMPS="golang.org/x/net@v0.64.0"
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 
 RUN git clone -q --depth 1 --branch ${KUBECTL_VERSION} https://github.com/kubernetes/kubernetes.git /src/kubernetes && \
