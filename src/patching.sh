@@ -2919,7 +2919,8 @@ _alert_code_bug() {
     echo "Pod: $pod_name (Status: CrashLoopBackOff)"
     echo ""
     echo "Recent logs:"
-    echo "$logs" | head -5 | sed 's/^/  /'
+    # The last lines: a crashing process logs its fatal error last, after its shutdown lines
+    echo "$logs" | tail -5 | sed 's/^/  /'
     echo ""
     echo "ACTION REQUIRED (OneLens Team):"
     echo "  1. Debug pod logs: kubectl logs -n onelens-agent $pod_name"

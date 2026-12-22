@@ -410,5 +410,13 @@ assert_contains "$r" "TRANSIENT onelens-agent-kube-state-metrics-1" "...a timeou
 r=$(_stuck onelens-agent-kube-state-metrics-1 "" "")
 assert_contains "$r" "TRANSIENT onelens-agent-kube-state-metrics-1" "pod json unreadable -> falls back to the default container's log, as before"
 
+# The CODE BUG alert shows the last log lines: Prometheus logs its fatal error after ~30
+# shutdown lines, so the first lines of the tail were all shutdown noise
+eval "$(sed -n '/^_alert_code_bug() {/,/^}/p' "$PATCHING")"
+SHUTDOWN='time=2026-12-22T11:34:10.563Z level=INFO source=main.go:1264 msg="Scrape discovery manager stopped"'
+r=$(_alert_code_bug onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m "$(for i in 1 2 3 4 5 6 7 8; do echo "$SHUTDOWN"; done; echo "$L3_BLOCK")")
+assert_contains "$r" "  $L3_BLOCK" "CODE BUG alert shows the fatal error (the last line)"
+assert_eq "$(echo "$r" | grep -c 'Scrape discovery manager stopped')" "4" "...with the 4 lines before it"
+
 test_summary
 exit $?
