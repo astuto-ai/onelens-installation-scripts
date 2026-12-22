@@ -1849,19 +1849,42 @@ if [ "$USAGE_BASED_APPLIED" != "true" ] && printf '%s\n' "${OOM_KUBECTL:-}" | gr
 fi
 
 # --- Prometheus WAL reset ---
-# A Prometheus OOM-killed at its memory cap while replaying its write-ahead log can't
-# start again: every start replays the same WAL and dies at the same point, and nothing
-# above can give it more memory. Delete the WAL and the head chunks, i.e. the data not yet
-# written to blocks (a few hours, which the dead server wasn't serving anyway). The
-# blocks, its history, stay. Only when the previous container's log shows it died
-# replaying, and at most once a day, so a server that also OOMs after starting can't
-# loop through resets. VictoriaMetrics has no WAL replay, so this is Prometheus only.
+# A Prometheus that dies replaying its write-ahead log can't start again: every start
+# replays the same WAL and dies at the same point. Two ways in:
+# - OOM-killed at its memory cap: nothing above can give it more memory.
+# - Exiting with an error, not an OOM kill (a WAL it can't replay after an unclean stop,
+#   a full volume): no memory raise helps, and the helm upgrade's wait on the crash loop
+#   leaves no time to act after it, so every run used to end the same way.
+# Delete the WAL and the head chunks, i.e. the data not yet written to blocks (a few
+# hours, which the dead server wasn't serving anyway). The blocks, its history, stay.
+# Only when the previous container's log shows it died replaying (or on a full volume),
+# and at most once a day, so a server that also dies after starting can't loop through
+# resets. VictoriaMetrics has no WAL replay, so this is Prometheus only.
 
 # prometheus_died_in_wal_replay "$log" — true when a container log shows head-chunk or
 # WAL replay and ends before the replay completed
 prometheus_died_in_wal_replay() {
     grep -qE 'Replaying WAL|WAL segment loaded|WAL checkpoint loaded|memory mappable chunks' <<< "$1" || return 1
     ! grep -qE 'WAL replay completed|TSDB started|Server is ready to receive web requests' <<< "$1"
+}
+
+# prometheus_wal_reset_helps "$log" — true when a container log shows a failure that
+# deleting the WAL fixes: it died replaying the WAL or head chunks, or its volume is full
+prometheus_wal_reset_helps() {
+    prometheus_died_in_wal_replay "$1" || grep -q 'no space left on device' <<< "$1"
+}
+
+# prometheus_error_loop_pod "$pods_json" — the pod whose prometheus-server keeps exiting
+# with an error: not Ready, 3+ restarts, and its last run ended with a non-zero exit that
+# isn't an OOM kill (OOM kills go through the memory raise above first)
+prometheus_error_loop_pod() {
+    echo "$1" | jq -r '
+        [.items[] | select(any(.status.containerStatuses[]?; .name == "prometheus-server"
+            and (.ready | not) and (.restartCount // 0) >= 3
+            and (.lastState.terminated.exitCode // 0) != 0
+            and .lastState.terminated.exitCode != 137
+            and .lastState.terminated.reason != "OOMKilled"))
+         | .metadata.name][0] // empty' 2>/dev/null || true
 }
 
 # prometheus_wal_reset_pod "$deployment_json" — the one-off pod that deletes wal/ and
@@ -1956,21 +1979,37 @@ reset_prometheus_wal() {
     return 1
 }
 
-if [ "${_OOM_LOOP_AT_CAP:-false}" = "true" ] && [ "$METRICS_BACKEND" = "prometheus" ]; then
+# --- Prometheus WAL reset: decision ---
+if [ "$METRICS_BACKEND" = "prometheus" ]; then
+    _wal_pods_json=$(kubectl get pods -n onelens-agent -o json 2>/dev/null || true)
+    _wal_pod=""
+    if [ "${_OOM_LOOP_AT_CAP:-false}" = "true" ]; then
+        _wal_cause="OOM-killed at its memory cap"
+        _wal_pod=$(echo "$_wal_pods_json" | jq -r '
+            [.items[] | select(any(.status.containerStatuses[]?; .name == "prometheus-server"
+                and (.lastState.terminated.reason == "OOMKilled" or .lastState.terminated.exitCode == 137)))
+             | .metadata.name][0] // empty' 2>/dev/null || true)
+    else
+        _wal_cause="exited with an error"
+        _wal_pod=$(prometheus_error_loop_pod "$_wal_pods_json")
+        if [ -n "$_wal_pod" ]; then
+            echo "Prometheus keeps exiting with an error: $(echo "$_wal_pods_json" | jq -r --arg p "$_wal_pod" '
+                [.items[] | select(.metadata.name == $p) | .status.containerStatuses[]? | select(.name == "prometheus-server")][0]
+                | "\($p) exit \(.lastState.terminated.exitCode) (\(.lastState.terminated.reason // "-")), \(.restartCount) restarts"' 2>/dev/null || echo "$_wal_pod")"
+        fi
+    fi
+fi
+if [ "$METRICS_BACKEND" = "prometheus" ] && { [ "${_OOM_LOOP_AT_CAP:-false}" = "true" ] || [ -n "${_wal_pod:-}" ]; }; then
     _wal_reset_age=$(kubectl get configmap onelens-agent-sizing-state -n onelens-agent -o json 2>/dev/null \
         | jq -r '.data["prometheus-server.last_wal_reset_at"] // empty | now - fromdateiso8601 | floor' 2>/dev/null || true)
-    _wal_pod=$(kubectl get pods -n onelens-agent -o json 2>/dev/null | jq -r '
-        [.items[] | select(any(.status.containerStatuses[]?; .name == "prometheus-server"
-            and (.lastState.terminated.reason == "OOMKilled" or .lastState.terminated.exitCode == 137)))
-         | .metadata.name][0] // empty' 2>/dev/null || true)
     _wal_log=""
     if [ -n "$_wal_pod" ]; then
         _wal_log=$(kubectl logs "$_wal_pod" -n onelens-agent -c prometheus-server --previous --tail=200 2>/dev/null || true)
     fi
     if [[ "$_wal_reset_age" =~ ^[0-9]+$ ]] && [ "$_wal_reset_age" -lt 86400 ]; then
         echo "Prometheus WAL reset: skipped, the last one was $((_wal_reset_age / 3600))h ago (at most one a day)"
-    elif ! prometheus_died_in_wal_replay "$_wal_log"; then
-        echo "Prometheus WAL reset: not needed (its last log doesn't show it died replaying the WAL)"
+    elif ! prometheus_wal_reset_helps "$_wal_log"; then
+        echo "Prometheus WAL reset: not needed (its last log doesn't show it died replaying the WAL or on a full volume)"
         if [ -n "$_wal_log" ]; then
             echo "  last log lines of ${_wal_pod}:"
             printf '%s\n' "$_wal_log" | tail -3 | cut -c1-250 | sed 's/^/    /'
@@ -1978,8 +2017,12 @@ if [ "${_OOM_LOOP_AT_CAP:-false}" = "true" ] && [ "$METRICS_BACKEND" = "promethe
     elif [[ "${JOB_DEADLINE:-}" =~ ^[0-9]+$ ]] && [ "$(_job_elapsed)" -gt $((JOB_DEADLINE - 540)) ] 2>/dev/null; then
         echo "Prometheus WAL reset: no time left in this Job; the next run does it"
     else
-        _wal_where=$(printf '%s\n' "$_wal_log" | grep 'WAL segment loaded' | tail -1 | grep -oE 'segment=[0-9]+ maxSegment=[0-9]+' || true)
-        echo "Prometheus OOM-killed at its memory cap while replaying its WAL${_wal_where:+ (died after $_wal_where)}"
+        if prometheus_died_in_wal_replay "$_wal_log"; then
+            _wal_where=$(printf '%s\n' "$_wal_log" | grep 'WAL segment loaded' | tail -1 | grep -oE 'segment=[0-9]+ maxSegment=[0-9]+' || true)
+            echo "Prometheus ${_wal_cause} while replaying its WAL${_wal_where:+ (died after $_wal_where)}"
+        else
+            echo "Prometheus ${_wal_cause}: no space left on its volume"
+        fi
         echo "Prometheus WAL reset: deleting the WAL not yet written to blocks; the blocks (history) stay"
         # The reset may use the Job's time up to 240s before its deadline (helm's minimum
         # wait plus its reserve); it needs at least 300s, checked above
@@ -2973,8 +3016,15 @@ _remediate_stuck_pods() {
                 ;;
 
             CrashLoopBackOff)
-                # Check logs to distinguish transient vs permanent
-                pod_logs=$(kubectl logs "$pod_name" -n onelens-agent --tail=20 2>/dev/null || echo "")
+                # Check logs to distinguish transient vs permanent: the last run of the
+                # container that keeps restarting. Without -c, kubectl reads the pod's first
+                # container, which in the Prometheus pod is the config-reloader sidecar: its
+                # "connection refused" to the down server read as a transient error.
+                local crash_container
+                crash_container=$(kubectl get pod "$pod_name" -n onelens-agent -o json 2>/dev/null \
+                    | jq -r '[.status.containerStatuses[]?] | sort_by(-(.restartCount // 0)) | .[0].name // empty' 2>/dev/null || true)
+                pod_logs=$(kubectl logs "$pod_name" -n onelens-agent ${crash_container:+-c "$crash_container"} --previous --tail=20 2>/dev/null \
+                    || kubectl logs "$pod_name" -n onelens-agent ${crash_container:+-c "$crash_container"} --tail=20 2>/dev/null || echo "")
 
                 if echo "$pod_logs" | grep -iq "OOMKilled\|out of memory"; then
                     # Skip CronJob-owned pods (agent OOM handled in Agent CronJob Health section)
