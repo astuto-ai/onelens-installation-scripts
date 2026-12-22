@@ -1,8 +1,10 @@
 #!/bin/bash
-# A Prometheus OOM-killed at its memory cap while replaying its WAL can never start again,
-# and no memory raise is left. patching.sh then deletes the WAL (not the blocks) once a day
-# at most. Also: without usage data the metrics backend keeps its CPU instead of dropping
-# to the tier value, since every change restarts it.
+# A Prometheus that dies replaying its WAL can never start again: OOM-killed at its memory
+# cap (no memory raise left), or exiting with an error that isn't an OOM kill (a WAL it
+# can't replay, a full volume). patching.sh then deletes the WAL (not the blocks) once a
+# day at most. Also: without usage data the metrics backend keeps its CPU instead of
+# dropping to the tier value, since every change restarts it; and the pod health check
+# reads the crash-looping container's own log, not the pod's first container.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -14,8 +16,9 @@ DEPLOY_FIXTURE="$(fixtures_dir)/prometheus-server-deployment.json"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-fn_block=$(sed -n '/^# prometheus_died_in_wal_replay /,/^if \[ "\${_OOM_LOOP_AT_CAP:-false}" = "true" \]/p' "$PATCHING" | sed '$d')
-decision_block=$(sed -n '/^if \[ "\${_OOM_LOOP_AT_CAP:-false}" = "true" \]/,/^fi$/p' "$PATCHING")
+fn_block=$(sed -n '/^# prometheus_died_in_wal_replay /,/^# --- Prometheus WAL reset: decision ---/p' "$PATCHING" | sed '$d')
+decision_block=$(sed -n '/^# --- Prometheus WAL reset: decision ---/,/^# --- Customer overrides/p' "$PATCHING" | sed '$d')
+stuck_pods_fn=$(sed -n '/^_remediate_stuck_pods() {/,/^}/p' "$PATCHING")
 guard_block=$(sed -n '/^# Memory guard: usage-based sizing/,/^# OOM-looping metrics backend:/p' "$PATCHING" | sed '$d')
 eval "$fn_block"
 
@@ -57,6 +60,38 @@ assert_eq "$(died "$(printf '%s\n' "$L3_WAL" "$L3_SEG" "$L3_DONE" "$L3_TSDB" "$L
 assert_eq "$(died "$(printf '%s\n' "$L3_WAL" "$L3_SEG" "$L3_DONE")")" "no" "killed after the replay completed -> not a replay death"
 assert_eq "$(died "$(printf '%s\n' "$L3_READY" "$L3_COMPACT" "$L3_COMPACT")")" "no" "killed while running -> not a replay death"
 assert_eq "$(died "")" "no" "no previous log -> no reset"
+
+# Failures a WAL reset fixes: a replay death, or a full volume (any phase)
+L3_ENOSPC='time=2026-11-26T09:12:00.200Z level=ERROR source=main.go:1290 msg="Fatal error" err="opening storage failed: create new segment file: write /data/wal/00000188: no space left on device"'
+L3_CONFIG='time=2026-11-26T09:12:00.200Z level=ERROR source=main.go:1290 msg="Error loading config (--config.file=/etc/config/prometheus.yml)" err="parsing YAML file /etc/config/prometheus.yml: yaml: line 12"'
+L3_BLOCK='time=2026-11-26T09:10:01.200Z level=ERROR source=main.go:1290 msg="Fatal error" err="opening storage failed: block dir: \"/data/01JDXKQ6B2E8Z0V4P8Y7S1T3AB\": invalid magic number 0"'
+helps() { if prometheus_wal_reset_helps "$1"; then echo yes; else echo no; fi; }
+assert_eq "$(helps "$(printf '%s\n' "$L3_START" "$L3_WAL" "$L3_SEG")")" "yes" "died replaying -> a reset helps"
+assert_eq "$(helps "$(printf '%s\n' "$L3_WAL" "$L3_SEG" "$L3_DONE" "$L3_ENOSPC")")" "yes" "replay completed, then the volume was full -> a reset helps"
+assert_eq "$(helps "$(printf '%s\n' "$L3_WAL" "$L3_DONE" "$L3_TSDB" "$L3_CONFIG")")" "no" "config error after startup -> a reset doesn't help"
+assert_eq "$(helps "$(printf '%s\n' "$L3_START" "$L3_BLOCK")")" "no" "corrupt block (before the WAL replay) -> a reset doesn't help"
+assert_eq "$(helps "")" "no" "no log -> no"
+
+# Which pod keeps exiting with an error (not an OOM kill)?
+# _srv <ready> <restarts> <exit code> <reason> — a Prometheus pod with that server status
+_srv() {
+    jq -nc --argjson ready "$1" --argjson n "$2" --argjson code "$3" --arg reason "$4" '{items: [
+        {metadata: {name: "onelens-agent-kube-state-metrics-1"}, status: {containerStatuses: [{name: "kube-state-metrics", ready: false, restartCount: 9, lastState: {terminated: {exitCode: 1, reason: "Error"}}}]}},
+        {metadata: {name: "onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m"}, status: {containerStatuses: [
+            {name: "prometheus-server-configmap-reload", ready: true, restartCount: 0, lastState: {}},
+            {name: "prometheus-server", ready: $ready, restartCount: $n, state: {waiting: {reason: "CrashLoopBackOff"}},
+             lastState: (if $code < 0 then {} else {terminated: {exitCode: $code, reason: $reason}} end)}]}}]}'
+}
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 8 1 Error)")" "onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m" "exit 1, 8 restarts, not ready -> error loop"
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 3 2 Error)")" "onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m" "exit 2 (panic), 3 restarts -> error loop"
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 2 1 Error)")" "" "only 2 restarts -> not yet"
+assert_eq "$(prometheus_error_loop_pod "$(_srv true 8 1 Error)")" "" "Ready now (it recovered) -> no"
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 8 137 Error)")" "" "exit 137 (OOM kill) -> the memory raise path, not this one"
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 8 137 OOMKilled)")" "" "OOMKilled -> the memory raise path"
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 8 0 Completed)")" "" "clean exit 0 -> no"
+assert_eq "$(prometheus_error_loop_pod "$(_srv false 8 -1 -)")" "" "no previous run recorded -> no"
+assert_eq "$(prometheus_error_loop_pod '{"items":[]}')" "" "no pods -> no"
+assert_eq "$(prometheus_error_loop_pod "")" "" "kubectl failed (empty) -> no"
 
 ###############################################################################
 # Test 3: the reset pod, built from the chart's real Prometheus deployment
@@ -183,8 +218,9 @@ OOM_POD_JSON='{"items":[{"metadata":{"name":"onelens-agent-prometheus-server-6cd
   {"metadata":{"name":"onelens-agent-kube-state-metrics-1"},"status":{"containerStatuses":[{"name":"kube-state-metrics","lastState":{}}]}}]}'
 REPLAY_LOG=$(printf '%s\n' "$L3_START" "$L3_WAL" "$L3_SEG")
 # _decide <at_cap> <backend> <last reset ts> <previous log> [elapsed] [deadline]
+# (PODS=<pods json> before the call replaces the OOM-killed pod)
 _decide() {
-    local at_cap="$1" backend="$2" last="$3" log="$4" elapsed="${5:-120}" deadline="${6-900}"
+    local at_cap="$1" backend="$2" last="$3" log="$4" elapsed="${5:-120}" deadline="${6-900}" pods="${PODS-$OOM_POD_JSON}"
     (
         cd "$TMP"; : > dcalls
         _OOM_LOOP_AT_CAP="$at_cap"; METRICS_BACKEND="$backend"; JOB_DEADLINE="$deadline"
@@ -194,8 +230,8 @@ _decide() {
             case "$*" in
                 "get configmap onelens-agent-sizing-state -n onelens-agent -o json")
                     jq -n --arg t "$last" '{data: ({"prometheus-server.last_oom_at": ""} + (if $t == "" then {} else {"prometheus-server.last_wal_reset_at": $t} end))}' ;;
-                "get pods -n onelens-agent -o json") echo "$OOM_POD_JSON" ;;
-                "logs onelens-agent-prometheus-server-6cd79d8854-h9zbf -n onelens-agent -c prometheus-server --previous --tail=200") printf '%s\n' "$log" ;;
+                "get pods -n onelens-agent -o json") echo "$pods" ;;
+                "logs onelens-agent-prometheus-server-"*" -n onelens-agent -c prometheus-server --previous --tail=200") echo "LOGS ${2}" >> dcalls; printf '%s\n' "$log" ;;
                 "patch configmap onelens-agent-sizing-state"*) echo "PATCH ${*: -1}" >> dcalls ;;
                 *) echo "unexpected: $*" >> dcalls ;;
             esac
@@ -238,6 +274,41 @@ r=$(_decide false prometheus "" "$REPLAY_LOG")
 assert_eq "$r" "--" "memory could still be raised -> nothing (the raise goes first)"
 r=$(_decide true victoriametrics "" "$REPLAY_LOG")
 assert_eq "$r" "--" "VictoriaMetrics -> nothing (no WAL replay)"
+
+# Exiting with an error, not an OOM kill: no memory raise, so _OOM_LOOP_AT_CAP stays false
+ERR_PODS=$(_srv false 8 1 Error)
+r=$(PODS="$ERR_PODS" _decide false prometheus "" "$REPLAY_LOG")
+assert_contains "$r" "Prometheus keeps exiting with an error: onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m exit 1 (Error), 8 restarts" "error loop -> logged with its exit code and restarts"
+assert_contains "$r" "LOGS onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m" "...reads that pod's previous prometheus-server log"
+assert_contains "$r" "Prometheus exited with an error while replaying its WAL (died after segment=41 maxSegment=187)" "...died replaying -> says where"
+assert_contains "$r" "RESET 660" "...and resets the WAL"
+assert_contains "$r" 'PATCH {"data":{"prometheus-server.last_wal_reset_at":"20' "...recorded for the once-a-day hold"
+
+r=$(PODS="$ERR_PODS" _decide false prometheus "" "$(printf '%s\n' "$L3_WAL" "$L3_SEG" "$L3_DONE" "$L3_ENOSPC")")
+assert_contains "$r" "Prometheus exited with an error: no space left on its volume" "full volume -> logged"
+assert_contains "$r" "RESET" "...and resets the WAL (frees the space it held)"
+
+r=$(PODS="$ERR_PODS" _decide false prometheus "" "$(printf '%s\n' "$L3_WAL" "$L3_DONE" "$L3_TSDB" "$L3_CONFIG")")
+assert_contains "$r" "not needed (its last log doesn't show it died replaying the WAL or on a full volume)" "config error -> no reset"
+assert_contains "$r" 'msg="Error loading config' "...and the error is printed, so the cause shows in the patching log"
+assert_eq "$(echo "$r" | grep -c RESET || true)" "0" "...reset not called"
+
+r=$(PODS="$ERR_PODS" _decide false prometheus "$(ago 7200)" "$REPLAY_LOG")
+assert_contains "$r" "skipped, the last one was 2h ago" "error loop, reset 2h ago -> skipped (no reset loop)"
+r=$(PODS="$ERR_PODS" _decide false prometheus "" "$REPLAY_LOG" 361 900)
+assert_contains "$r" "no time left in this Job" "error loop, 361s used -> next run"
+assert_eq "$(echo "$r" | grep -c RESET || true)" "0" "...reset not called"
+
+r=$(PODS="$(_srv false 2 1 Error)" _decide false prometheus "" "$REPLAY_LOG")
+assert_eq "$r" "--" "2 restarts -> nothing yet"
+r=$(PODS="$(_srv true 8 1 Error)" _decide false prometheus "" "$REPLAY_LOG")
+assert_eq "$r" "--" "Ready -> nothing"
+r=$(PODS="$(_srv false 8 137 Error)" _decide false prometheus "" "$REPLAY_LOG")
+assert_eq "$r" "--" "exit 137 below the cap -> nothing here (the memory raise goes first)"
+r=$(PODS="$ERR_PODS" _decide false victoriametrics "" "$REPLAY_LOG")
+assert_eq "$r" "--" "VictoriaMetrics -> nothing"
+r=$(PODS="" _decide false prometheus "" "$REPLAY_LOG")
+assert_eq "$r" "--" "kubectl get pods failed -> nothing"
 
 _decide_failed_reset() {
     (
@@ -287,6 +358,57 @@ msg=$(USAGE_BASED_APPLIED=false METRICS_LABEL=Prometheus METRICS_RESOURCES_PATH=
     CURRENT_VALUES='{"prometheus":{"server":{"resources":{"requests":{"cpu":"0.8"},"limits":{"cpu":"0.8"}}}}}' \
     PROMETHEUS_CPU_REQUEST=600m PROMETHEUS_CPU_LIMIT=600m bash -c "source '$(lib_dir)/resource-sizing.sh'; $guard_block")
 assert_contains "$msg" "Prometheus CPU limit: keeping existing 0.8 (tier calculated 600m)" "kept CPU is logged"
+
+###############################################################################
+# Test 7: the pod health check reads the crash-looping container's own last log
+###############################################################################
+SIDECAR_LOG='level=ERROR msg="Failed to trigger reload. Retrying." err="Post \"http://127.0.0.1:9090/-/reload\": dial tcp 127.0.0.1:9090: connect: connection refused"'
+PROM_POD='{"status":{"containerStatuses":[
+  {"name":"prometheus-server-configmap-reload","ready":true,"restartCount":0},
+  {"name":"prometheus-server","ready":false,"restartCount":8,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}}'
+KSM_POD='{"status":{"containerStatuses":[{"name":"kube-state-metrics","ready":false,"restartCount":5,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}}'
+# _stuck <pod> <pod json> <previous log of -c <container>> [rc of the --previous read]
+# Which handler _remediate_stuck_pods picks for one CrashLoopBackOff pod, and with which log.
+# A read without -c returns the pod's first container (the sidecar in the Prometheus pod).
+_stuck() {
+    local _t_pod="$1" _t_json="$2" _t_prev="$3" _t_prev_rc="${4:-0}"
+    (
+        _can_remediate() { return 0; }
+        _get_pod_failure_reason() { echo CrashLoopBackOff; }
+        _remediate_oomkilled_pod() { echo "OOM $1"; }
+        _remediate_transient_crash() { echo "TRANSIENT $1"; }
+        _alert_code_bug() { echo "CODE_BUG $1 :: $2"; }
+        kubectl() {
+            case "$*" in
+                "get pods -n onelens-agent --no-headers") echo "$_t_pod   0/1   CrashLoopBackOff   8   20m" ;;
+                "get pod $_t_pod -n onelens-agent -o jsonpath={.status.phase}") echo Running ;;
+                "get pod $_t_pod -n onelens-agent -o json") echo "$_t_json" ;;
+                "logs $_t_pod -n onelens-agent -c "*" --previous --tail=20") echo "PREV ${6}" >> "$TMP/scalls"; printf '%s\n' "$_t_prev"; return "$_t_prev_rc" ;;
+                "logs $_t_pod -n onelens-agent -c "*" --tail=20") echo "CURRENT ${6}" >> "$TMP/scalls"; echo "current run of ${6}" ;;
+                "logs $_t_pod -n onelens-agent --previous --tail=20"|"logs $_t_pod -n onelens-agent --tail=20") echo "$SIDECAR_LOG" ;;
+                *) echo "unexpected: $*" >> "$TMP/scalls" ;;
+            esac
+        }
+        : > "$TMP/scalls"
+        eval "$stuck_pods_fn"
+        _remediate_stuck_pods 2>&1
+        cat "$TMP/scalls"
+    )
+}
+r=$(_stuck onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m "$PROM_POD" "$L3_BLOCK")
+assert_contains "$r" "PREV prometheus-server" "Prometheus pod: reads the server's previous run, not the sidecar"
+assert_contains "$r" "CODE_BUG onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m :: $L3_BLOCK" "...so its real error is reported (not a transient error from the sidecar's log)"
+assert_eq "$(echo "$r" | grep -c TRANSIENT || true)" "0" "...and it is not treated as transient"
+
+r=$(_stuck onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m "$PROM_POD" "" 1)
+assert_contains "$r" "CURRENT prometheus-server" "no previous run readable -> the server's current run"
+
+r=$(_stuck onelens-agent-kube-state-metrics-1 "$KSM_POD" 'E1222 dial tcp 10.0.0.1:443: i/o timeout')
+assert_contains "$r" "PREV kube-state-metrics" "single-container pod: its own previous run"
+assert_contains "$r" "TRANSIENT onelens-agent-kube-state-metrics-1" "...a timeout is still a transient error"
+
+r=$(_stuck onelens-agent-kube-state-metrics-1 "" "")
+assert_contains "$r" "TRANSIENT onelens-agent-kube-state-metrics-1" "pod json unreadable -> falls back to the default container's log, as before"
 
 test_summary
 exit $?
