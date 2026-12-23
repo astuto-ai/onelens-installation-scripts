@@ -1857,9 +1857,11 @@ fi
 #   leaves no time to act after it, so every run used to end the same way.
 # Delete the WAL and the head chunks, i.e. the data not yet written to blocks (a few
 # hours, which the dead server wasn't serving anyway). The blocks, its history, stay.
-# Only when the previous container's log shows it died replaying (or on a full volume),
-# and at most once a day, so a server that also dies after starting can't loop through
-# resets. VictoriaMetrics has no WAL replay, so this is Prometheus only.
+# Only when its last run's log shows it died replaying (or on a full volume), and at most
+# once a day, so a server that also dies after starting can't loop through resets. When
+# the previous run's log is gone, the current run's is read: in a crash loop that is the
+# run that just died, or a replay heading the same way. VictoriaMetrics has no WAL
+# replay, so this is Prometheus only.
 
 # prometheus_died_in_wal_replay "$log" — true when a container log shows head-chunk or
 # WAL replay and ends before the replay completed
@@ -1885,6 +1887,20 @@ prometheus_error_loop_pod() {
             and .lastState.terminated.exitCode != 137
             and .lastState.terminated.reason != "OOMKilled"))
          | .metadata.name][0] // empty' 2>/dev/null || true
+}
+
+# container_last_log <pod> <container> <lines> — the log of the container's last run in
+# onelens-agent: its previous run's, or its current run's when there is none (no
+# container: the pod's default container). kubectl logs --previous can succeed with only
+# kubelet's "unable to retrieve container logs for containerd://..." once the dead
+# container's log is gone; that counts as none.
+container_last_log() {
+    local _cl_log
+    _cl_log=$(kubectl logs "$1" -n onelens-agent ${2:+-c "$2"} --previous --tail="$3" 2>/dev/null || true)
+    if [ -z "$_cl_log" ] || ! grep -qv '^unable to retrieve container logs' <<< "$_cl_log"; then
+        _cl_log=$(kubectl logs "$1" -n onelens-agent ${2:+-c "$2"} --tail="$3" 2>/dev/null || true)
+    fi
+    printf '%s\n' "$_cl_log"
 }
 
 # prometheus_wal_reset_pod "$deployment_json" — the one-off pod that deletes wal/ and
@@ -2004,7 +2020,7 @@ if [ "$METRICS_BACKEND" = "prometheus" ] && { [ "${_OOM_LOOP_AT_CAP:-false}" = "
         | jq -r '.data["prometheus-server.last_wal_reset_at"] // empty | now - fromdateiso8601 | floor' 2>/dev/null || true)
     _wal_log=""
     if [ -n "$_wal_pod" ]; then
-        _wal_log=$(kubectl logs "$_wal_pod" -n onelens-agent -c prometheus-server --previous --tail=200 2>/dev/null || true)
+        _wal_log=$(container_last_log "$_wal_pod" prometheus-server 200)
     fi
     if [[ "$_wal_reset_age" =~ ^[0-9]+$ ]] && [ "$_wal_reset_age" -lt 86400 ]; then
         echo "Prometheus WAL reset: skipped, the last one was $((_wal_reset_age / 3600))h ago (at most one a day)"
@@ -3024,8 +3040,7 @@ _remediate_stuck_pods() {
                 local crash_container
                 crash_container=$(kubectl get pod "$pod_name" -n onelens-agent -o json 2>/dev/null \
                     | jq -r '[.status.containerStatuses[]?] | sort_by(-(.restartCount // 0)) | .[0].name // empty' 2>/dev/null || true)
-                pod_logs=$(kubectl logs "$pod_name" -n onelens-agent ${crash_container:+-c "$crash_container"} --previous --tail=20 2>/dev/null \
-                    || kubectl logs "$pod_name" -n onelens-agent ${crash_container:+-c "$crash_container"} --tail=20 2>/dev/null || echo "")
+                pod_logs=$(container_last_log "$pod_name" "$crash_container" 20)
 
                 if echo "$pod_logs" | grep -iq "OOMKilled\|out of memory"; then
                     # Skip CronJob-owned pods (agent OOM handled in Agent CronJob Health section)
