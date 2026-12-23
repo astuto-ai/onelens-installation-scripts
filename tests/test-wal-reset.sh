@@ -4,7 +4,9 @@
 # can't replay, a full volume). patching.sh then deletes the WAL (not the blocks) once a
 # day at most. Also: without usage data the metrics backend keeps its CPU instead of
 # dropping to the tier value, since every change restarts it; and the pod health check
-# reads the crash-looping container's own log, not the pod's first container.
+# reads the crash-looping container's own log, not the pod's first container. When the
+# previous run's log is gone, the reset decision and the health check read the current
+# run's.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/test-helpers.sh"
@@ -218,7 +220,8 @@ OOM_POD_JSON='{"items":[{"metadata":{"name":"onelens-agent-prometheus-server-6cd
   {"metadata":{"name":"onelens-agent-kube-state-metrics-1"},"status":{"containerStatuses":[{"name":"kube-state-metrics","lastState":{}}]}}]}'
 REPLAY_LOG=$(printf '%s\n' "$L3_START" "$L3_WAL" "$L3_SEG")
 # _decide <at_cap> <backend> <last reset ts> <previous log> [elapsed] [deadline]
-# (PODS=<pods json> before the call replaces the OOM-killed pod)
+# (PODS=<pods json> before the call replaces the OOM-killed pod; CUR_LOG=<log> is the
+# current run's log, read when the previous one is empty or gone)
 _decide() {
     local at_cap="$1" backend="$2" last="$3" log="$4" elapsed="${5:-120}" deadline="${6-900}" pods="${PODS-$OOM_POD_JSON}"
     (
@@ -232,6 +235,7 @@ _decide() {
                     jq -n --arg t "$last" '{data: ({"prometheus-server.last_oom_at": ""} + (if $t == "" then {} else {"prometheus-server.last_wal_reset_at": $t} end))}' ;;
                 "get pods -n onelens-agent -o json") echo "$pods" ;;
                 "logs onelens-agent-prometheus-server-"*" -n onelens-agent -c prometheus-server --previous --tail=200") echo "LOGS ${2}" >> dcalls; printf '%s\n' "$log" ;;
+                "logs onelens-agent-prometheus-server-"*" -n onelens-agent -c prometheus-server --tail=200") echo "CURLOGS ${2}" >> dcalls; printf '%s\n' "${CUR_LOG-}" ;;
                 "patch configmap onelens-agent-sizing-state"*) echo "PATCH ${*: -1}" >> dcalls ;;
                 *) echo "unexpected: $*" >> dcalls ;;
             esac
@@ -259,7 +263,10 @@ assert_contains "$r" "not needed" "OOM while running -> no reset"
 assert_contains "$r" 'msg="write block"' "...and the last log lines are printed for diagnosis"
 assert_eq "$(echo "$r" | grep -c RESET || true)" "0" "...reset not called"
 r=$(_decide true prometheus "" "")
-assert_contains "$r" "not needed" "no previous log -> no reset"
+assert_contains "$r" "not needed" "no previous or current log -> no reset"
+assert_contains "$r" "CURLOGS onelens-agent-prometheus-server-6cd79d8854-h9zbf" "...after trying the current run's log"
+r=$(_decide true prometheus "" "$REPLAY_LOG")
+assert_eq "$(echo "$r" | grep -c CURLOGS || true)" "0" "previous log readable -> the current run's isn't read"
 
 r=$(_decide true prometheus "" "$REPLAY_LOG" 361 900)
 assert_contains "$r" "no time left in this Job" "361s used of 900 (under 300s for the reset) -> next run"
@@ -291,6 +298,22 @@ assert_contains "$r" "RESET" "...and resets the WAL (frees the space it held)"
 r=$(PODS="$ERR_PODS" _decide false prometheus "" "$(printf '%s\n' "$L3_WAL" "$L3_DONE" "$L3_TSDB" "$L3_CONFIG")")
 assert_contains "$r" "not needed (its last log doesn't show it died replaying the WAL or on a full volume)" "config error -> no reset"
 assert_contains "$r" 'msg="Error loading config' "...and the error is printed, so the cause shows in the patching log"
+assert_eq "$(echo "$r" | grep -c RESET || true)" "0" "...reset not called"
+
+# The previous run's log is gone: kubectl logs --previous succeeds with only kubelet's
+# "unable to retrieve container logs" line. Seen on a customer cluster: one run lost
+# to "not needed" while the server crash-looped in its WAL replay.
+GONE='unable to retrieve container logs for containerd://3f1e0c7a9b2d4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f'
+r=$(PODS="$ERR_PODS" CUR_LOG="$REPLAY_LOG" _decide false prometheus "" "$GONE")
+assert_contains "$r" "CURLOGS onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m" "previous log gone -> reads the current run's"
+assert_contains "$r" "Prometheus exited with an error while replaying its WAL (died after segment=41 maxSegment=187)" "...which is replaying -> logged"
+assert_contains "$r" "RESET 660" "...and the WAL is reset"
+r=$(PODS="$ERR_PODS" CUR_LOG="$(printf '%s\n' "$L3_READY" "$L3_COMPACT")" _decide false prometheus "" "$GONE")
+assert_contains "$r" "not needed" "previous log gone, current run past its replay -> no reset"
+assert_contains "$r" 'msg="write block"' "...and the current run's last lines are printed"
+assert_eq "$(echo "$r" | grep -c RESET || true)" "0" "...reset not called"
+r=$(PODS="$ERR_PODS" _decide false prometheus "" "$GONE")
+assert_contains "$r" "not needed" "previous log gone and no current log -> no reset"
 assert_eq "$(echo "$r" | grep -c RESET || true)" "0" "...reset not called"
 
 r=$(PODS="$ERR_PODS" _decide false prometheus "$(ago 7200)" "$REPLAY_LOG")
@@ -403,12 +426,63 @@ assert_eq "$(echo "$r" | grep -c TRANSIENT || true)" "0" "...and it is not treat
 r=$(_stuck onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m "$PROM_POD" "" 1)
 assert_contains "$r" "CURRENT prometheus-server" "no previous run readable -> the server's current run"
 
+r=$(_stuck onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m "$PROM_POD" "$GONE")
+assert_contains "$r" "CURRENT prometheus-server" "previous run's log gone (kubelet's 'unable to retrieve' line) -> the server's current run"
+assert_contains "$r" "CODE_BUG onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m :: current run of prometheus-server" "...and that log is the one reported"
+
 r=$(_stuck onelens-agent-kube-state-metrics-1 "$KSM_POD" 'E1222 dial tcp 10.0.0.1:443: i/o timeout')
 assert_contains "$r" "PREV kube-state-metrics" "single-container pod: its own previous run"
 assert_contains "$r" "TRANSIENT onelens-agent-kube-state-metrics-1" "...a timeout is still a transient error"
 
 r=$(_stuck onelens-agent-kube-state-metrics-1 "" "")
 assert_contains "$r" "TRANSIENT onelens-agent-kube-state-metrics-1" "pod json unreadable -> falls back to the default container's log, as before"
+
+# The CODE BUG alert shows the last log lines: Prometheus logs its fatal error after ~30
+# shutdown lines, so the first lines of the tail were all shutdown noise
+eval "$(sed -n '/^_alert_code_bug() {/,/^}/p' "$PATCHING")"
+SHUTDOWN='time=2026-12-22T11:34:10.563Z level=INFO source=main.go:1264 msg="Scrape discovery manager stopped"'
+r=$(_alert_code_bug onelens-agent-prometheus-server-7d9f6b5c4b-q2x8m "$(for i in 1 2 3 4 5 6 7 8; do echo "$SHUTDOWN"; done; echo "$L3_BLOCK")")
+assert_contains "$r" "  $L3_BLOCK" "CODE BUG alert shows the fatal error (the last line)"
+assert_eq "$(echo "$r" | grep -c 'Scrape discovery manager stopped')" "4" "...with the 4 lines before it"
+
+###############################################################################
+# Test 8: container_last_log — the previous run's log, else the current run's
+###############################################################################
+# _cll <previous output> <previous rc> <current output> [container] -> its output, then the reads made
+_cll() {
+    local _t_prev="$1" _t_rc="$2" _t_cur="$3" _t_c="${4-prometheus-server}"
+    (
+        : > "$TMP/lcalls"
+        kubectl() {
+            echo "$*" >> "$TMP/lcalls"
+            case "$*" in
+                *" --previous "*) printf '%s\n' "$_t_prev"; return "$_t_rc" ;;
+                *) printf '%s\n' "$_t_cur" ;;
+            esac
+        }
+        container_last_log onelens-agent-prometheus-server-x "$_t_c" 200
+        echo "--"; cat "$TMP/lcalls"
+    )
+}
+r=$(_cll "$REPLAY_LOG" 0 "current")
+assert_contains "$r" "$L3_SEG" "previous run's log returned"
+assert_eq "$(echo "$r" | grep -c '^logs ')" "1" "...the current run's isn't read"
+assert_contains "$r" "logs onelens-agent-prometheus-server-x -n onelens-agent -c prometheus-server --previous --tail=200" "...read from that container, with the line count"
+r=$(_cll "$GONE" 0 "$REPLAY_LOG")
+assert_contains "$r" "$L3_SEG" "only kubelet's 'unable to retrieve' line -> the current run's log"
+assert_eq "$(echo "$r" | grep -c "$GONE" || true)" "0" "...and that line is dropped"
+assert_contains "$r" "logs onelens-agent-prometheus-server-x -n onelens-agent -c prometheus-server --tail=200" "...read from the same container"
+r=$(_cll "" 1 "$REPLAY_LOG")
+assert_contains "$r" "$L3_SEG" "no previous run (kubectl fails) -> the current run's log"
+r=$(_cll "" 0 "$REPLAY_LOG")
+assert_contains "$r" "$L3_SEG" "empty previous log -> the current run's log"
+r=$(_cll "$GONE" 0 "")
+assert_eq "$(echo "$r" | sed -n '1p')" "" "neither readable -> empty"
+r=$(_cll "$(printf '%s\n' "$L3_WAL" "$GONE")" 0 "current")
+assert_contains "$r" "$L3_WAL" "a real log that also holds that text -> kept"
+r=$(_cll "sidecar log" 0 "current" "")
+assert_contains "$r" "logs onelens-agent-prometheus-server-x -n onelens-agent --previous --tail=200" "no container named -> no -c (the pod's default container)"
+assert_contains "$r" "sidecar log" "...and its log returned"
 
 test_summary
 exit $?
