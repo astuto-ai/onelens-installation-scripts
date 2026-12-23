@@ -3200,6 +3200,15 @@ if [ -n "$DEFAULT_CLUSTER_ID" ]; then
     HELM_CMD="$HELM_CMD --set prometheus-opencost-exporter.opencost.exporter.defaultClusterId=\"$DEFAULT_CLUSTER_ID\""
 fi
 
+# OpenCost liveness: on every start OpenCost downloads and parses its cloud's price list
+# before it serves /healthz. At 100m CPU the AWS EC2 list for one region took ~170s from
+# container start, past the ~150s the probe allowed (a 120s delay, then 3 failures 10s
+# apart), so it was killed just as it finished, on every start, and the agent exported
+# nothing. 300s leaves room; a hung OpenCost is still restarted 30s after that. Set here,
+# not in globalvalues.yaml: that file is built into the deployer image, so a change there
+# reaches a cluster only when its deployer is upgraded.
+HELM_CMD="$HELM_CMD --set prometheus-opencost-exporter.opencost.exporter.livenessProbe.initialDelaySeconds=300"
+
 # PVC settings
 HELM_CMD="$HELM_CMD \
   --set prometheus.server.persistentVolume.enabled=$PVC_ENABLED \
