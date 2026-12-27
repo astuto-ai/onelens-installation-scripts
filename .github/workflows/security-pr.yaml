@@ -1,0 +1,15 @@
+name: Security scan
+
+# The shared PR security scan: drafts are skipped, and marking a PR ready runs it.
+# "security-scan / Security Scan (PR, shared)" is a required check.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  security-scan:
+    if: ${{ !github.event.pull_request.draft }}
+    uses: astuto-ai/pr-checks/.github/workflows/security-pr.yml@main

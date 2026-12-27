@@ -1,5 +1,6 @@
 name: PR Jira Check
 
+# The shared Jira check: drafts are skipped, and marking a PR ready runs it.
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
@@ -11,5 +12,9 @@ permissions:
 jobs:
   jira-check:
     if: ${{ !github.event.pull_request.draft }}
-    uses: ./.github/workflows/pr-jira-check-reusable.yml
-    secrets: inherit
+    uses: astuto-ai/pr-checks/.github/workflows/pr-jira-check.yml@main
+    secrets:                       # only the four the check reads, never every secret
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      JIRA_ACCOUNTS: ${{ secrets.JIRA_ACCOUNTS }}
